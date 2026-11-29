@@ -9,7 +9,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "predev": "node tools/build-craft.mjs",
+    "prebuild": "node tools/build-craft.mjs"
   },
   "repository": {
     "type": "git",
