@@ -12,12 +12,12 @@ import { store } from '../lib/store.js';
 import { parseAmount, formatMoney } from '../lib/money.js';
 import { todayISO, isValidISO } from '../lib/dates.js';
 import { CURRENCIES } from '../lib/currencies.js';
-import { PAYMENT_METHODS } from '../lib/ocr.js';
+const PAYMENT_METHODS = ['Card', 'Cash', 'Bank transfer', 'Mobile payment', 'Other'];
 import { isEditable } from '../lib/reports.js';
 import { previewURL, receiptURL, invalidateReceipt, isPdf, openReceiptViewer } from './receipt.js';
 import { formatBytes } from '../lib/util.js';
 
-export function openExpenseForm({ expense = null, prefill = {}, receiptFile = null, ocr = null, onSaved = null, onDeleted = null } = {}) {
+export function openExpenseForm({ expense = null, prefill = {}, receiptFile = null, ocr = null, onSaved = null, onDeleted = null, onClose = null } = {}) {
   const editing = !!expense;
   const base = { date: todayISO(), currency: store.settings.baseCurrency, paymentMethod: 'Card', ...(expense || {}), ...prefill };
   let pendingFile = receiptFile;
@@ -216,7 +216,7 @@ export function openExpenseForm({ expense = null, prefill = {}, receiptFile = nu
     if (label && sel) { sel.id = sel.id || fieldId(); label.setAttribute('for', sel.id); wrap.removeAttribute('id'); }
   }
 
-  const modal = openModal({ title: editing ? 'Edit expense' : 'New expense', content: form });
+  const modal = openModal({ title: editing ? 'Edit expense' : 'New expense', content: form, onClose });
   if (!editing && !merchant.value && globalThis.matchMedia?.('(min-width: 640px)').matches) merchant.focus();
   return modal;
 }

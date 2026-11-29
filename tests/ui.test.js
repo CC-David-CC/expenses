@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { el, append, inlineError } from '../src/ui/dom.js';
 import { applyTheme, currentTheme } from '../src/ui/theme.js';
 import { icon, normalizeIconName } from '../src/ui/icons.js';
-import { canSignOut } from '../src/views/settings.js';
+import { settingsView } from '../src/views/settings.js';
 import { routeFor, ROUTES } from '../src/ui/shell.js';
 import { openModal, closeAllModals } from '../src/ui/modal.js';
 import { shouldOnboard } from '../src/ui/onboarding.js';
@@ -69,13 +69,11 @@ describe('icons', () => {
   });
 });
 
-describe('sign-out visibility follows puter.env', () => {
-  it('hides sign-out inside the Puter desktop and shows it on the web', () => {
-    expect(canSignOut({ env: 'app' })).toBe(false);
-    expect(canSignOut({ env: 'web' })).toBe(true);
-    expect(canSignOut({ env: 'gui' })).toBe(true);
-    expect(canSignOut(undefined)).toBe(true);
-  });
+it('shows the local workspace without a provider link or sign-in controls', () => {
+  const settings = settingsView();
+  expect(settings.textContent).toContain('Current WebOS workspace');
+  expect(settings.textContent).not.toMatch(/Puter|sign out|vision model/i);
+  expect(settings.querySelector('a[href*="puter.com"]')).toBeNull();
 });
 
 describe('routing', () => {

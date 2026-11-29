@@ -10,7 +10,7 @@ import { dashboardView } from '../views/dashboard.js';
 import { expensesView } from '../views/expenses.js';
 import { reportsView } from '../views/reports.js';
 import { reconcileView } from '../views/reconcile.js';
-import { settingsView, confirmSignOut, canSignOut } from '../views/settings.js';
+import { settingsView } from '../views/settings.js';
 
 /* Four destinations on the mobile tab bar plus More; routes marked tab: false
    live in the More sheet there. The desktop sidebar shows everything. */
@@ -99,7 +99,7 @@ export function mountShell(appRoot) {
   }
 
   /* Sidebar (desktop) */
-  const username = store.user?.username || 'Puter user';
+  const username = store.user?.username || 'Guest';
   const sidebarNav = el('div', { style: { display: 'contents' } });
   const sidebar = el('nav.sidebar', { 'aria-label': 'Main navigation' },
     el('div.brand', {}, el('img', { src: './icons/icon-192.png', width: 28, height: 28, alt: '' }), 'Expenses'),
@@ -112,9 +112,7 @@ export function mountShell(appRoot) {
     el('div.sidebar-user', {},
       el('span.user-avatar', { 'aria-hidden': 'true' }, username.charAt(0).toUpperCase()),
       el('span.name', { title: username }, username),
-      canSignOut() && el('button.icon-btn', {
-        type: 'button', html: icon('logout', 18, 2), 'aria-label': 'Sign out', title: 'Sign out', onclick: confirmSignOut,
-      })
+
     )
   );
 

@@ -1,8 +1,8 @@
 {
   "name": "Expenses",
   "short_name": "Expenses",
-  "description": "Receipt capture with AI OCR, expense reports, and reconciliation. Private, fast, on every device.",
-  "id": "expenses-puter",
+  "description": "Manual receipt capture, expense reports, and reconciliation in WebOS Files.",
+  "id": "expenses",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

@@ -1,17 +1,9 @@
-/**
- * Receipt capture: choose or shoot an image, run OCR through Puter AI while
- * the preview shows progress, then hand the result to the expense form for
- * confirmation. Several files at once queue up and are confirmed one by one.
- */
-
+/* Capture receipt attachments for manual expense entry. */
 import { el } from './dom.js';
 import { icon } from './icons.js';
 import { openModal } from './modal.js';
 import { toast } from './toast.js';
-import { store } from '../lib/store.js';
-import { runReceiptOcr } from '../lib/ocr.js';
 import { openExpenseForm } from './expenseform.js';
-import { previewURL } from './receipt.js';
 
 const MAX_BYTES = 10 * 1024 * 1024;
 const ACCEPT = /^(image\/|application\/pdf)/;
@@ -64,70 +56,8 @@ export function openCapture({ onSaved = null } = {}) {
     if (tooBig.length) toast(`${tooBig.length} file${tooBig.length === 1 ? ' is' : 's are'} over 10 MB and skipped`, { icon: 'warn' });
     if (!usable.length) return;
     modal.close();
-    await processQueue(usable, { onSaved });
+    for (const file of usable) {
+      await new Promise(resolve => openExpenseForm({receiptFile: file, onSaved, onClose: resolve}));
+    }
   }
-}
-
-/** Run OCR on each file in turn and open the confirmation form for each. */
-async function processQueue(files, { onSaved }) {
-  let index = 0;
-  for (const file of files) {
-    index += 1;
-    const label = files.length > 1 ? ` (${index} of ${files.length})` : '';
-    // eslint-disable-next-line no-await-in-loop
-    await captureOne(file, { label, onSaved });
-  }
-}
-
-function captureOne(file, { label, onSaved }) {
-  return new Promise((resolve) => {
-    const preview = el('div.capture-preview', {},
-      /pdf$/i.test(file.type) ? el('span.receipt-pdf-mark', { html: icon('file', 34, 1.5) }) : el('img', { src: previewURL(file), alt: '' }),
-      el('div.capture-scan', { 'aria-hidden': 'true' })
-    );
-    const status = el('p.capture-status', { role: 'status' }, 'Reading the receipt with AI');
-    const skip = el('button.btn.btn-ghost', { type: 'button' }, 'Skip AI, fill in manually');
-    const cancel = el('button.btn.btn-outline', { type: 'button' }, 'Cancel');
-    const body = el('div.capture-body', {}, preview, status, el('div.row', { style: { justifyContent: 'center', marginTop: '14px' } }, cancel, skip));
-
-    let settled = false;
-    let aborted = false;
-    const finish = () => { if (!settled) { settled = true; resolve(); } };
-    const modal = openModal({ title: `Reading receipt${label}`, content: body, onClose: () => { if (!settled) { aborted = true; finish(); } } });
-
-    skip.onclick = () => {
-      aborted = true;
-      settled = true;
-      modal.close();
-      openExpenseForm({ receiptFile: file, onSaved, prefill: {} });
-      resolve();
-    };
-    cancel.onclick = () => { aborted = true; modal.close(); };
-
-    if (import.meta.env?.PROD || !store.settings.autoOcr) { skip.click(); return; }
-
-    runReceiptOcr(file, { categories: store.categories, baseCurrency: store.settings.baseCurrency, model: store.settings.ocrModel })
-      .then(({ result, source }) => {
-        if (aborted) return;
-        settled = true;
-        modal.close();
-        const prefill = {
-          merchant: result.merchant || '', amount: result.total, currency: result.currency, date: result.date || undefined,
-          categoryId: result.categoryId, paymentMethod: result.paymentMethod || 'Card', tax: result.tax,
-          notes: result.notes || '', items: result.items,
-        };
-        openExpenseForm({ prefill, receiptFile: file, ocr: { source, confidence: result.confidence }, onSaved });
-        resolve();
-      })
-      .catch((err) => {
-        if (aborted) return;
-        console.error(err);
-        status.textContent = err.message || 'Couldn’t read the receipt.';
-        status.classList.add('is-error');
-        preview.classList.add('done');
-        skip.textContent = 'Fill in manually';
-        skip.classList.remove('btn-ghost');
-        skip.classList.add('btn-primary');
-      });
-  });
 }

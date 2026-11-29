@@ -1,5 +1,5 @@
 /**
- * Data layer on Puter. Small, hot documents live in KV; expenses live in one
+ * In-memory workspace data layer. Small, hot documents live in KV; expenses live in one
  * file per month under the app's data folder so loading never scans history;
  * receipts are files next to them; statement lines share one file.
  *
@@ -19,7 +19,7 @@
 
 import { uid, round2, extensionFor } from './util.js';
 import { monthKey, todayISO } from './dates.js';
-import { DEFAULT_OCR_MODEL } from './ocr.js';
+import {workspace} from './workspace.js';
 import { applyTransition, canTransition } from './reports.js';
 
 export const KV_KEYS = {
@@ -39,8 +39,6 @@ export const DEFAULT_SETTINGS = {
   theme: 'system',
   onboarded: false,
   sampleData: false,
-  ocrModel: DEFAULT_OCR_MODEL,
-  autoOcr: true,
 };
 
 export const DEFAULT_CATEGORIES = [
@@ -91,7 +89,7 @@ export function normalizeExpense(input, now = Date.now()) {
 }
 
 export class Store extends EventTarget {
-  constructor(getSdk = () => globalThis.puter) {
+  constructor(getSdk = () => workspace) {
     super();
     this.getSdk = getSdk;
     this.settings = { ...DEFAULT_SETTINGS };
@@ -534,5 +532,4 @@ export class Store extends EventTarget {
   }
 }
 
-import {workspace} from './workspace.js';
-export const store = import.meta.env?.PROD ? new Store(()=>workspace) : new Store();
+export const store = new Store();

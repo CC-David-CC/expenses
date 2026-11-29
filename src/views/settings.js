@@ -5,25 +5,11 @@ import { applyTheme, currentTheme } from '../ui/theme.js';
 import { openModal, confirmDialog } from '../ui/modal.js';
 import { toast } from '../ui/toast.js';
 import { CURRENCIES } from '../lib/currencies.js';
-import { DEFAULT_OCR_MODEL } from '../lib/ocr.js';
 import { exportJSONFile } from '../lib/export.js';
 import { catDot, catColor } from '../ui/common.js';
 import { wipeSampleData } from '../lib/sample.js';
 import { openOnboarding } from '../ui/onboarding.js';
 import { openCapture } from '../ui/capture.js';
-
-/** Inside the Puter desktop the host owns the session, so no sign-out is offered. */
-export function canSignOut(sdk = globalThis.puter) {
-  return !import.meta.env?.PROD && sdk?.env !== 'app';
-}
-
-export async function confirmSignOut() {
-  if (import.meta.env?.PROD) return;
-  const ok = await confirmDialog({ title: 'Sign out?', message: 'Your data stays in your Puter account. Sign back in anytime.', confirmLabel: 'Sign out', danger: false });
-  if (!ok) return;
-  try { puter.auth.signOut(); } catch { /* ignore */ }
-  location.reload();
-}
 
 export function settingsView() {
   const root = el('section.view', { 'aria-labelledby': 'set-title' });
@@ -56,16 +42,6 @@ export function settingsView() {
           el('div.grow', {}, el('div.title', {}, 'Categories'), el('div.sub', {}, `${store.categories.length} categories`)),
           el('span', { html: icon('chevR', 18), style: { color: 'var(--ink-3)' } }))),
 
-      !import.meta.env?.PROD && el('h2.section-title', {}, 'AI receipt reading'),
-      !import.meta.env?.PROD && el('div.settings-list', {},
-        el('div.settings-row', {},
-          el('div.grow', {}, el('div.title', {}, 'Read receipts automatically'), el('div.sub', {}, 'Run OCR when a receipt is captured. Off means every field is typed by hand.')),
-          switchEl(s.autoOcr, (v) => store.updateSettings({ autoOcr: v }).then(render))),
-        el('div.settings-row', {},
-          el('div.grow', {}, el('div.title', {}, 'Vision model'), el('div.sub', {}, 'Any vision-capable model Puter offers. Leave blank for the default.')),
-          el('input.input', { type: 'text', value: s.ocrModel === DEFAULT_OCR_MODEL ? '' : s.ocrModel, placeholder: DEFAULT_OCR_MODEL, 'aria-label': 'Vision model', style: { maxWidth: '220px' },
-            onchange: (e) => store.updateSettings({ ocrModel: e.target.value.trim() || DEFAULT_OCR_MODEL }).then(() => toast('Model saved')).catch(() => toast('Couldn’t save', { icon: 'wifiOff' })) }))),
-
       el('h2.section-title', {}, 'Your data'),
       el('div.settings-list', {},
         el('button.settings-row.clickable', { type: 'button', onclick: async () => {
@@ -87,17 +63,8 @@ export function settingsView() {
       el('h2.section-title', {}, 'Account'),
       el('div.settings-list', {},
         el('div.settings-row', {}, el('span.user-avatar', { 'aria-hidden': 'true' }, (store.user?.username || 'P').charAt(0).toUpperCase()),
-          el('div.grow', {}, el('div.title', {}, store.user?.username || 'Puter user'), el('div.sub', {}, store.user?.email || 'Current WebOS workspace')),
-          canSignOut() && el('button.btn.btn-outline.btn-sm', { type: 'button', html: icon('logout', 14, 2.2), onclick: confirmSignOut }, 'Sign out'))),
-
-      !import.meta.env?.PROD && el('p.small.muted', { style: { textAlign: 'center', margin: '8px 0 24px' } }, 'Expenses stores everything in your own Puter account. Powered by ',
-        el('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noopener' }, 'Puter'), '.')
+          el('div.grow', {}, el('div.title', {}, store.user?.username || 'Guest'), el('div.sub', {}, store.user?.email || 'Current WebOS workspace'))))
     );
-  }
-
-  function switchEl(on, onChange) {
-    const btn = el('button.switch', { type: 'button', role: 'switch', 'aria-checked': String(!!on), onclick: () => { const next = btn.getAttribute('aria-checked') !== 'true'; btn.setAttribute('aria-checked', String(next)); onChange(next).catch(() => toast('Couldn’t save', { icon: 'wifiOff' })); } });
-    return btn;
   }
 
   function importBackup() {
