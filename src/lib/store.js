@@ -20,7 +20,7 @@
 import { uid, round2, extensionFor } from './util.js';
 import { monthKey, todayISO } from './dates.js';
 import {workspace} from './workspace.js';
-import { applyTransition, canTransition } from './reports.js';
+import { applyTransition, canTransition, isEditable, reportDay, reportLocation, settlementSnapshot } from './reports.js';
 
 export const KV_KEYS = {
   settings: 'exp:settings:v1',
@@ -53,6 +53,8 @@ export const DEFAULT_CATEGORIES = [
 ];
 
 export const EXPORT_VERSION = 1;
+const BOOK_EDITS = Symbol('book edits');
+const RECONCILIATION_FIELDS = new Set(['reconciled', 'reconciledAt', 'statementLineId']);
 
 function parseValue(v, fallback) {
   if (v === undefined || v === null) return fallback;
@@ -142,7 +144,8 @@ export class Store extends EventTarget {
     const prev = this._queues.get(path) || Promise.resolve();
     const next = prev.catch(() => {}).then(task);
     this._queues.set(path, next);
-    next.finally(() => { if (this._queues.get(path) === next) this._queues.delete(path); });
+    const clear = () => { if (this._queues.get(path) === next) this._queues.delete(path); };
+    next.then(clear, clear);
     return next;
   }
 
@@ -245,8 +248,9 @@ export class Store extends EventTarget {
 
   async _ensureMonth(key) {
     if (this.months.includes(key)) return;
-    this.months = [...this.months, key].sort().reverse();
-    await this._kvSet(KV_KEYS.months, this.months);
+    const months = [...this.months, key].sort().reverse();
+    await this._kvSet(KV_KEYS.months, months);
+    this.months = months;
   }
 
   /**
@@ -258,51 +262,66 @@ export class Store extends EventTarget {
     return this._enqueue(monthPath(key), async () => {
       const list = await this.loadMonth(key);
       const next = fn(list);
-      this._months.set(key, next);
       await this.sdk.fs.write(monthPath(key), JSON.stringify(next), { createMissingParents: true, overwrite: true });
+      this._months.set(key, next);
       return next;
     });
   }
 
-  async addExpense(data) {
-    const exp = normalizeExpense(data);
-    const key = monthKey(exp.date);
-    await this._ensureMonth(key);
-    await this._mutateMonth(key, (list) => [exp, ...list]);
-    this.emit('expenses', { id: exp.id });
-    return exp;
+  addExpense(data) {
+    return this._enqueue(BOOK_EDITS, async () => {
+      const report = this._requireDraft(data.reportId);
+      const exp = normalizeExpense({ ...data, date: data.date || reportDay(report) });
+      const key = monthKey(exp.date);
+      await this._ensureMonth(key);
+      await this._mutateMonth(key, (list) => [exp, ...list]);
+      this.emit('expenses', { id: exp.id });
+      return exp;
+    });
   }
 
-  async updateExpense(id, patch) {
+  updateExpense(id, patch) {
+    return this._enqueue(BOOK_EDITS, () => this._updateExpense(id, patch));
+  }
+
+  async _updateExpense(id, patch) {
     const current = this.getExpense(id) || (await this.loadAll(), this.getExpense(id));
     if (!current) throw new Error('Expense not found');
-    const fromKey = monthKey(current.date);
-    const toKey = monthKey(patch.date || current.date);
-    let next = null;
+    if (Object.keys(patch).some((key) => !RECONCILIATION_FIELDS.has(key))) {
+      this._requireDraft(current.reportId);
+      if (Object.hasOwn(patch, 'reportId')) this._requireDraft(patch.reportId);
+    }
+    const previousReceipt = current.receiptPath;
+    const next = normalizeExpense({ ...current, ...patch, id, createdAt: current.createdAt });
+    const invalidatedMatch = current.statementLineId && ['amount', 'currency', 'date'].some((key) => next[key] !== current[key]);
+    if (invalidatedMatch) Object.assign(next, { reconciled: false, reconciledAt: null, statementLineId: null });
+    const fromKey = monthKey(current.date), toKey = monthKey(next.date);
     if (fromKey === toKey) {
-      // Merge against the list inside the queue: `current` may be stale by the time we run.
-      await this._mutateMonth(fromKey, (list) => list.map((e) => {
-        if (e.id !== id) return e;
-        next = normalizeExpense({ ...e, ...patch, id, createdAt: e.createdAt });
-        return next;
-      }));
+      await this._mutateMonth(fromKey, (list) => list.map((e) => e.id === id ? next : e));
     } else {
       await this._ensureMonth(toKey);
-      await this._mutateMonth(fromKey, (list) => {
-        const found = list.find((e) => e.id === id) || current;
-        next = normalizeExpense({ ...found, ...patch, id, createdAt: found.createdAt });
-        return list.filter((e) => e.id !== id);
-      });
       await this._mutateMonth(toKey, (list) => [next, ...list]);
+      try {
+        await this._mutateMonth(fromKey, (list) => list.filter((e) => e.id !== id));
+      } catch (error) {
+        await this._mutateMonth(toKey, (list) => list.filter((e) => e.id !== id));
+        throw error;
+      }
     }
-    if (!next) throw new Error('Expense not found');
+    if (invalidatedMatch) await this._detachLine(current.statementLineId);
+    if (previousReceipt && previousReceipt !== next.receiptPath) await this.deleteReceipt(previousReceipt);
     this.emit('expenses', { id });
     return next;
   }
 
-  async deleteExpense(id) {
+  deleteExpense(id) {
+    return this._enqueue(BOOK_EDITS, () => this._deleteExpense(id));
+  }
+
+  async _deleteExpense(id) {
     const current = this.getExpense(id) || (await this.loadAll(), this.getExpense(id));
     if (!current) return;
+    this._requireDraft(current.reportId);
     const key = monthKey(current.date);
     await this._mutateMonth(key, (list) => list.filter((e) => e.id !== id));
     if (current.statementLineId) await this.unmatchLine(current.statementLineId, { silent: true });
@@ -314,7 +333,7 @@ export class Store extends EventTarget {
 
   async saveReceipt(expenseId, file) {
     const ext = extensionFor(file.type, file.name);
-    const path = `${RECEIPTS_DIR}/${expenseId}.${ext}`;
+    const path = `${RECEIPTS_DIR}/${expenseId}.${uid()}.${ext}`;
     await this.sdk.fs.write(path, file, { createMissingParents: true, overwrite: true });
     return { receiptPath: path, receiptMime: file.type || null, receiptName: file.name || `receipt.${ext}` };
   }
@@ -324,6 +343,9 @@ export class Store extends EventTarget {
   }
 
   async deleteReceipt(path) {
+    if (this.reports.some((report) => [...(report.revisions || []), report.settlement].some((revision) =>
+      revision?.expenses.some((expense) => expense.receiptPath === path)))) return;
+    if ((await this.loadAll()).some((expense) => expense.receiptPath === path)) return;
     try { await this.sdk.fs.delete(path); } catch { /* already gone */ }
   }
 
@@ -333,51 +355,94 @@ export class Store extends EventTarget {
     return this.reports.find((r) => r.id === id) || null;
   }
 
-  async _saveReports() {
-    await this._writeJson(REPORTS_PATH, this.reports);
-    this.emit('reports');
-  }
-
-  async createReport({ title, notes = '' }) {
-    const now = Date.now();
-    const report = {
-      id: uid(), title: String(title || '').trim() || 'Untitled report', notes, status: 'draft',
-      submittedAt: null, approvedAt: null, reimbursedAt: null, createdAt: now, updatedAt: now,
-    };
-    this.reports = [report, ...this.reports];
-    await this._saveReports();
+  _requireDraft(id) {
+    if (!id) return null;
+    const report = this.report(id);
+    if (!report) throw Error('Report not found');
+    if (!isEditable(report)) throw Error('This report is locked. Open a draft correction to make changes.');
     return report;
   }
 
-  async updateReport(id, patch) {
-    this.reports = this.reports.map((r) => (r.id === id ? { ...r, ...patch, id, updatedAt: Date.now() } : r));
-    await this._saveReports();
-    return this.report(id);
+  async _saveReports(reports) {
+    await this._writeJson(REPORTS_PATH, reports);
+    this.reports = reports;
+    this.emit('reports');
   }
 
-  async transitionReport(id, to) {
-    const r = this.report(id);
-    if (!r) throw new Error('Report not found');
-    if (!canTransition(r.status, to)) throw new Error(`Cannot move a ${r.status} report to ${to}`);
-    this.reports = this.reports.map((x) => (x.id === id ? applyTransition(x, to) : x));
-    await this._saveReports();
-    return this.report(id);
+  createReport({ title, notes = '', location, timeZone }) {
+    return this._enqueue(BOOK_EDITS, async () => {
+      const now = Date.now();
+      const report = {
+        id: uid(), title: String(title || '').trim() || 'Untitled report', notes, status: 'draft',
+        ...reportLocation(location, timeZone), revision: 1, revisions: [], settlement: null,
+        submittedAt: null, approvedAt: null, reimbursedAt: null, createdAt: now, updatedAt: now,
+      };
+      await this._saveReports([report, ...this.reports]);
+      return report;
+    });
+  }
+
+  updateReport(id, patch) {
+    return this._enqueue(BOOK_EDITS, async () => {
+      const report = this._requireDraft(id);
+      const { title, notes, location, timeZone } = { ...report, ...patch };
+      const next = { ...report, title, notes, ...reportLocation(location, timeZone), updatedAt: Date.now() };
+      await this._saveReports(this.reports.map((r) => r.id === id ? next : r));
+      return next;
+    });
+  }
+
+  transitionReport(id, to) {
+    return this._enqueue(BOOK_EDITS, async () => {
+      const report = this.report(id);
+      if (!report) throw Error('Report not found');
+      if (!canTransition(report.status, to)) throw Error(`Cannot move a ${report.status} report to ${to}`);
+      const next = applyTransition(report, to);
+      if (to === 'reimbursed') next.settlement = settlementSnapshot(next, await this.loadAll(), this.categories);
+      await this._saveReports(this.reports.map((r) => r.id === id ? next : r));
+      return next;
+    });
+  }
+
+  startCorrection(id, explanation) {
+    return this._enqueue(BOOK_EDITS, async () => {
+      const report = this.report(id);
+      if (report?.status !== 'reimbursed') throw Error('Only a reimbursed report can start a correction.');
+      const reason = String(explanation ?? '').trim();
+      if (!reason || reason.length > 500) throw Error('Enter a reason for this correction.');
+      const settled = report.settlement ?? settlementSnapshot(report, await this.loadAll(), this.categories);
+      const next = {
+        ...report, status: 'draft', revision: settled.revision + 1, settlement: null,
+        revisions: [...(report.revisions || []), { ...settled, reason, correctedAt: Date.now() }],
+        submittedAt: null, approvedAt: null, reimbursedAt: null, updatedAt: Date.now(),
+      };
+      await this._saveReports(this.reports.map((r) => r.id === id ? next : r));
+      return next;
+    });
   }
 
   /** Delete a report; its expenses go back to unreported. */
-  async deleteReport(id) {
-    await this.loadAll();
-    const affected = this.allExpenses().filter((e) => e.reportId === id).map((e) => e.id);
-    await this.setReport(affected, null);
-    this.reports = this.reports.filter((r) => r.id !== id);
-    await this._saveReports();
+  deleteReport(id) {
+    return this._enqueue(BOOK_EDITS, async () => {
+      const report = this._requireDraft(id);
+      if (report.revisions?.length) throw Error('This report has reimbursement history and cannot be deleted.');
+      const affected = (await this.loadAll()).filter((e) => e.reportId === id).map((e) => e.id);
+      await this._setReport(affected, null);
+      await this._saveReports(this.reports.filter((r) => r.id !== id));
+    });
   }
 
   /** Assign (or with null, unassign) expenses to a report, one write per month. */
-  async setReport(expenseIds, reportId) {
+  setReport(expenseIds, reportId) {
+    return this._enqueue(BOOK_EDITS, () => this._setReport(expenseIds, reportId));
+  }
+
+  async _setReport(expenseIds, reportId) {
     const ids = new Set(expenseIds);
     if (!ids.size) return;
-    await this.loadAll();
+    this._requireDraft(reportId);
+    const all = await this.loadAll();
+    for (const expense of all) if (ids.has(expense.id)) this._requireDraft(expense.reportId);
     const now = Date.now();
     for (const key of this.months) {
       const list = this._months.get(key) || [];
@@ -473,20 +538,22 @@ export class Store extends EventTarget {
 
   /* ------------------------------------------------------------ export / import */
 
-  async exportAll() {
-    await this.loadAll();
-    const expenses = {};
-    for (const key of this.months) expenses[key] = this._months.get(key) || [];
-    return {
-      app: 'expenses',
-      version: EXPORT_VERSION,
-      exportedAt: new Date().toISOString(),
-      settings: this.settings,
-      categories: this.categories,
-      reports: this.reports,
-      expenses,
-      statements: await this.loadStatements(),
-    };
+  exportAll() {
+    return this._enqueue(BOOK_EDITS, async () => {
+      await this.loadAll();
+      const expenses = {};
+      for (const key of this.months) expenses[key] = this._months.get(key) || [];
+      return structuredClone({
+        app: 'expenses',
+        version: EXPORT_VERSION,
+        exportedAt: new Date().toISOString(),
+        settings: this.settings,
+        categories: this.categories,
+        reports: this.reports,
+        expenses,
+        statements: await this.loadStatements(),
+      });
+    });
   }
 
   /**

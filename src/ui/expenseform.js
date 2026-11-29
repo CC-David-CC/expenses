@@ -13,7 +13,7 @@ import { parseAmount, formatMoney } from '../lib/money.js';
 import { todayISO, isValidISO } from '../lib/dates.js';
 import { CURRENCIES } from '../lib/currencies.js';
 const PAYMENT_METHODS = ['Card', 'Cash', 'Bank transfer', 'Mobile payment', 'Other'];
-import { isEditable } from '../lib/reports.js';
+import { isEditable, reportDay } from '../lib/reports.js';
 import { previewURL, receiptURL, invalidateReceipt, isPdf, openReceiptViewer } from './receipt.js';
 import { formatBytes } from '../lib/util.js';
 
@@ -46,6 +46,15 @@ export function openExpenseForm({ expense = null, prefill = {}, receiptFile = nu
     el('option', { value: '', selected: !base.reportId }, 'Not in a report'),
     reportLocked && el('option', { value: currentReport.id, selected: true }, currentReport.title),
     draftReports.map((r) => el('option', { value: r.id, selected: r.id === base.reportId }, r.title)));
+  let manuallyDated = editing || Object.hasOwn(prefill, 'date');
+  function useReportCalendar() {
+    const selected = store.report(report.value);
+    date.max = reportDay(selected);
+    if (!manuallyDated) date.value = date.max;
+  }
+  date.addEventListener('input', () => { manuallyDated = true; });
+  report.addEventListener('change', useReportCalendar);
+  useReportCalendar();
 
   /* Receipt panel: preview of the pending file or the stored receipt. */
   const receiptPanel = el('div.receipt-panel');
@@ -85,14 +94,14 @@ export function openExpenseForm({ expense = null, prefill = {}, receiptFile = nu
             el('div.sub', {}, [pendingFile ? 'Ready to upload' : 'Stored in this expense book', size].filter(Boolean).join(', '))
           ),
           hasStored && !pendingFile && el('button.icon-btn', { type: 'button', html: icon('eye', 18, 2), 'aria-label': 'View receipt', onclick: () => openReceiptViewer(expense) }),
-          el('button.icon-btn', { type: 'button', html: icon('swap', 18, 2), 'aria-label': 'Replace receipt', title: 'Replace', onclick: () => fileInput.click() }),
-          el('button.icon-btn.danger', {
+          !reportLocked && el('button.icon-btn', { type: 'button', html: icon('swap', 18, 2), 'aria-label': 'Replace receipt', title: 'Replace', onclick: () => fileInput.click() }),
+          !reportLocked && el('button.icon-btn.danger', {
             type: 'button', html: icon('x', 18, 2), 'aria-label': 'Remove receipt', title: 'Remove',
             onclick: () => { pendingFile = null; removeReceipt = true; renderReceipt(); },
           })
         )
       );
-    } else {
+    } else if (!reportLocked) {
       receiptPanel.append(
         el('div.receipt-add', {},
           el('button.btn.btn-outline.btn-sm', { type: 'button', html: icon('camera', 15, 2.2), onclick: () => cameraInput.click() }, 'Take photo'),
@@ -115,7 +124,7 @@ export function openExpenseForm({ expense = null, prefill = {}, receiptFile = nu
   );
 
   const saveBtn = el('button.btn.btn-primary', { type: 'submit' }, editing ? 'Save changes' : 'Save expense');
-  const deleteBtn = editing && el('button.btn.btn-danger', {
+  const deleteBtn = editing && !reportLocked && el('button.btn.btn-danger', {
     type: 'button',
     onclick: async () => {
       const ok = await confirmDialog({ title: 'Delete this expense?', message: 'The expense and its receipt are removed. This cannot be undone.', confirmLabel: 'Delete' });
@@ -136,12 +145,14 @@ export function openExpenseForm({ expense = null, prefill = {}, receiptFile = nu
     novalidate: true,
     onsubmit: async (e) => {
       e.preventDefault();
+      if (reportLocked) return;
       const amt = parseAmount(amount.value);
+      const today = reportDay(store.report(report.value));
       let bad = false;
       merchantErr.show(merchant.value.trim() ? null : 'Enter a merchant name');
       amountErr.show(amt === null || amt <= 0 ? 'Enter an amount greater than zero' : null);
-      dateErr.show(isValidISO(date.value) && date.value <= todayISO() ? null : 'Enter a date, today or earlier');
-      bad = !merchant.value.trim() || amt === null || amt <= 0 || !isValidISO(date.value) || date.value > todayISO();
+      dateErr.show(isValidISO(date.value) && date.value <= today ? null : 'Enter a date, today or earlier in the report calendar');
+      bad = !merchant.value.trim() || amt === null || amt <= 0 || !isValidISO(date.value) || date.value > today;
       if (bad) { form.querySelector('[aria-invalid="true"]')?.focus(); return; }
 
       saveBtn.disabled = true;
@@ -153,27 +164,28 @@ export function openExpenseForm({ expense = null, prefill = {}, receiptFile = nu
         notes: notes.value.trim(), items: base.items || [], ocr: base.ocr || (ocr ? { source: ocr.source, confidence: ocr.confidence, at: Date.now() } : null),
         reportId: reportLocked ? base.reportId : (report.value || null),
       };
+      let newReceipt;
       try {
         let saved;
         if (editing) {
           const patch = { ...data };
           if (removeReceipt && expense.receiptPath) {
-            await store.deleteReceipt(expense.receiptPath);
-            invalidateReceipt(expense.receiptPath);
             Object.assign(patch, { receiptPath: null, receiptMime: null, receiptName: null });
           }
           if (pendingFile) {
-            if (expense.receiptPath) invalidateReceipt(expense.receiptPath);
-            Object.assign(patch, await store.saveReceipt(expense.id, pendingFile));
+            newReceipt = await store.saveReceipt(expense.id, pendingFile);
+            Object.assign(patch, newReceipt);
           }
           saved = await store.updateExpense(expense.id, patch);
+          if (expense.receiptPath && expense.receiptPath !== saved.receiptPath) invalidateReceipt(expense.receiptPath);
         } else {
           saved = await store.addExpense(data);
           if (pendingFile) {
             try {
-              const meta = await store.saveReceipt(saved.id, pendingFile);
-              saved = await store.updateExpense(saved.id, meta);
+              newReceipt = await store.saveReceipt(saved.id, pendingFile);
+              saved = await store.updateExpense(saved.id, newReceipt);
             } catch (err) {
+              if (newReceipt) await store.deleteReceipt(newReceipt.receiptPath);
               console.error(err);
               toast('Expense saved, but the receipt didn’t upload', { icon: 'warn' });
             }
@@ -183,10 +195,11 @@ export function openExpenseForm({ expense = null, prefill = {}, receiptFile = nu
         toast(editing ? 'Expense updated' : 'Expense saved');
         onSaved?.(saved);
       } catch (err) {
+        if (newReceipt) await store.deleteReceipt(newReceipt.receiptPath);
         console.error(err);
         saveBtn.disabled = false;
         saveBtn.textContent = editing ? 'Save changes' : 'Save expense';
-        toast('Couldn’t save. Check your connection', { icon: 'wifiOff' });
+        toast(err.message || 'Couldn’t save the expense', { icon: 'warn' });
       }
     },
   },
@@ -204,10 +217,10 @@ export function openExpenseForm({ expense = null, prefill = {}, receiptFile = nu
     el('div.field-row', {},
       field('Paid with', el('div.select-wrap', {}, method)),
       field('Tax', tax, { hint: '(optional)' })),
-    field('Report', el('div.select-wrap', {}, report), reportLocked ? { hint: '(locked: report already submitted)' } : {}),
+    field('Report', el('div.select-wrap', {}, report), reportLocked ? { hint: 'This report is locked.' } : {}),
     field('Notes', notes, { hint: '(optional)' }),
     itemsBlock,
-    el('div.row.end', {}, deleteBtn, el('span.grow'), saveBtn)
+    !reportLocked && el('div.row.end', {}, deleteBtn, el('span.grow'), saveBtn)
   );
   // field() sets ids on the wrapper's control; the selects inside .select-wrap need the label to point at them.
   for (const wrap of form.querySelectorAll('.field > .select-wrap')) {
@@ -216,7 +229,10 @@ export function openExpenseForm({ expense = null, prefill = {}, receiptFile = nu
     if (label && sel) { sel.id = sel.id || fieldId(); label.setAttribute('for', sel.id); wrap.removeAttribute('id'); }
   }
 
-  const modal = openModal({ title: editing ? 'Edit expense' : 'New expense', content: form, onClose });
+  if (reportLocked) {
+    for (const control of form.querySelectorAll('input, select, textarea')) control.disabled = true;
+  }
+  const modal = openModal({ title: reportLocked ? 'Expense details' : editing ? 'Edit expense' : 'New expense', content: form, onClose });
   if (!editing && !merchant.value && globalThis.matchMedia?.('(min-width: 640px)').matches) merchant.focus();
   return modal;
 }

@@ -1,7 +1,8 @@
 /** Expense reports: a bundle of expenses that moves through a fixed lifecycle. */
 
 import { totalsByCurrency } from './money.js';
-import { monthLabel } from './dates.js';
+import { isTimeZone, monthLabel, todayISO } from './dates.js';
+import { round2 } from './util.js';
 
 export const REPORT_STATUSES = ['draft', 'submitted', 'approved', 'reimbursed'];
 
@@ -38,6 +39,34 @@ export function isEditable(report) {
 
 export function reportExpenses(report, expenses) {
   return expenses.filter((e) => e.reportId === report.id);
+}
+
+export function reportLocation(location, timeZone) {
+  const name = String(location ?? '').trim();
+  const zone = String(timeZone ?? '').trim();
+  if (name.length > 80 || (name || zone) && (!name || !isTimeZone(zone))) {
+    throw Error('Enter a location name and a valid IANA time zone, or leave both blank.');
+  }
+  return { location: name || null, timeZone: zone || null };
+}
+
+export const reportDay = (report, instant = new Date()) => todayISO(instant, report?.timeZone);
+
+export function settlementSnapshot(report, expenses, categories) {
+  return structuredClone({
+    revision: report.revision ?? 1, title: report.title, notes: report.notes,
+    location: report.location ?? null, timeZone: report.timeZone ?? null,
+    reimbursedAt: report.reimbursedAt, expenses: reportExpenses(report, expenses), categories,
+  });
+}
+
+export function settlementDifference(expenses, prior) {
+  const before = totalsByCurrency(prior.expenses);
+  const after = totalsByCurrency(expenses);
+  for (const code of new Set([...before.keys(), ...after.keys()])) {
+    after.set(code, round2((after.get(code) || 0) - (before.get(code) || 0)));
+  }
+  return after;
 }
 
 export function reportTotals(report, expenses) {

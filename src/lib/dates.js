@@ -6,8 +6,25 @@ export function toISO(d) {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
 
-export function todayISO(now = new Date()) {
-  return toISO(now);
+const regionalClocks = new Map();
+
+export function isTimeZone(zone) {
+  if (typeof zone !== 'string' || !/^[A-Za-z][A-Za-z0-9_+/-]*$/.test(zone)) return false;
+  if (regionalClocks.has(zone)) return true;
+  try {
+    regionalClocks.set(zone, new Intl.DateTimeFormat('en-CA', {
+      timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
+    }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function todayISO(now = new Date(), zone) {
+  if (!isTimeZone(zone)) return toISO(now);
+  const parts = Object.fromEntries(regionalClocks.get(zone).formatToParts(now).map(({type, value}) => [type, value]));
+  return `${parts.year.padStart(4, '0')}-${parts.month}-${parts.day}`;
 }
 
 export function isValidISO(s) {

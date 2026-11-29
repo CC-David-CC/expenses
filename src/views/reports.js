@@ -1,14 +1,58 @@
 import { el, clear, field } from '../ui/dom.js';
 import { icon } from '../ui/icons.js';
 import { store } from '../lib/store.js';
-import { formatTotals, formatMoney } from '../lib/money.js';
+import { formatTotals, formatMoney, totalsByCurrency } from '../lib/money.js';
 import { formatDate, monthKey } from '../lib/dates.js';
-import { REPORT_STATUSES, STATUS_LABEL, nextStatus, transitionLabel, isEditable, reportTotals, reportExpenses, suggestReportTitle } from '../lib/reports.js';
+import { REPORT_STATUSES, STATUS_LABEL, nextStatus, transitionLabel, isEditable, reportTotals, reportExpenses,
+  suggestReportTitle, reportDay, settlementDifference } from '../lib/reports.js';
 import { statusBadge, expenseListByDay, emptyState, skeletonList, sectionHead, expenseRow } from '../ui/common.js';
 import { openModal, confirmDialog } from '../ui/modal.js';
 import { toast } from '../ui/toast.js';
 import { openExpenseForm } from '../ui/expenseform.js';
-import { downloadBlob, expensesToCSV } from '../lib/export.js';
+import { openReceiptViewer } from '../ui/receipt.js';
+import { downloadBlob, reportCSV } from '../lib/export.js';
+
+const locationLabel = (report) => report.location ? `${report.location} · ${report.timeZone}` : 'Browser calendar';
+const localDate = (report, at) => formatDate(reportDay(report, new Date(at)));
+
+function downloadCSV({text, filename}) {
+  downloadBlob(new Blob([text], {type: 'text/csv;charset=utf-8'}), filename);
+}
+
+function revisionHistory(report, expenses, previous) {
+  const difference = settlementDifference(expenses, previous);
+  const delta = [...difference].map(([code, value]) => `${code} ${formatMoney(value, code, {signed: true})}`).join(' · ');
+  return el('section.card.report-revisions', {},
+    sectionHead('Reimbursement history'),
+    el('p.quiet-note', {}, `Difference from revision ${previous.revision} · ${delta || 'No change'}`),
+    ...[...report.revisions].reverse().map((revision) => el('details.quiet-note', {},
+      el('summary', {}, `Revision ${revision.revision} · ${localDate(revision, revision.reimbursedAt)} · ${formatTotals(totalsByCurrency(revision.expenses), store.settings.baseCurrency)}`),
+      el('p', {}, revision.reason),
+      el('button.btn.btn-outline.btn-sm', {type: 'button', onclick: () => downloadCSV(reportCSV(report, expenses, store.categories, revision))},
+        `Download revision ${revision.revision} CSV`),
+      ...revision.expenses.filter(({receiptPath}) => !!receiptPath).map((expense) => el('p', {},
+        el('button.btn.btn-ghost.btn-sm', {type: 'button', onclick: () => openReceiptViewer(expense)},
+          `Original receipt for ${expense.merchant}`))))));
+}
+
+function correctionForm(report) {
+  const reason = el('textarea.textarea', {rows: 3, required: true, maxlength: 500, name: 'correction-reason'});
+  const save = el('button.btn.btn-primary', {type: 'submit'}, 'Create draft correction');
+  const feedback = el('p.muted', {role: 'status'});
+  const form = el('form', {onsubmit: async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    try {
+      await store.startCorrection(report.id, reason.value);
+      modal.close();
+      toast('Draft correction created');
+    } catch (error) {
+      save.disabled = false;
+      feedback.textContent = error.message;
+    }
+  }}, field('Reason for correction', reason), feedback, save);
+  const modal = openModal({title: 'Correct a reimbursed report', content: form});
+}
 
 export function reportsView({ navigate, params }) {
   return params?.id ? reportDetail({ navigate, id: params.id }) : reportsList({ navigate });
@@ -19,6 +63,8 @@ export function reportsView({ navigate, params }) {
 function reportsList({ navigate }) {
   const root = el('section.view', { 'aria-labelledby': 'rep-title' });
   let filter = 'open';
+  let locationFilter = '';
+  const location = el('select.select', { 'aria-label': 'Report location', onchange: () => { locationFilter = location.value; render(); } });
   const listWrap = el('div', { 'aria-busy': 'true' }, skeletonList(3));
   const seg = el('div.segmented', { role: 'group', 'aria-label': 'Filter reports' },
     ['open', 'reimbursed', 'all'].map((f) => el('button', {
@@ -30,7 +76,7 @@ function reportsList({ navigate }) {
     el('div.page-head', {},
       el('div', {}, el('h1.page-title', { id: 'rep-title' }, 'Reports'), el('p.page-sub', {}, 'Bundle expenses and track them to reimbursement')),
       el('div.page-actions', {}, el('button.btn.btn-primary', { type: 'button', html: icon('plus', 16, 2.2), onclick: () => openReportForm({ onSaved: (r) => navigate(`#/reports/${r.id}`) }) }, 'New report'))),
-    el('div.filter-bar', {}, seg),
+    el('div.filter-bar', {}, seg, location),
     listWrap
   );
 
@@ -39,7 +85,11 @@ function reportsList({ navigate }) {
   async function render() {
     try { all = await store.loadAll(); } catch (err) { console.error(err); }
     if (!alive) return;
-    const reports = store.reports.filter((r) => filter === 'all' || (filter === 'reimbursed' ? r.status === 'reimbursed' : r.status !== 'reimbursed'));
+    const locations = [...new Set(store.reports.map(locationLabel))].sort();
+    location.replaceChildren(el('option', {value: ''}, 'All locations'),
+      ...locations.map((name) => el('option', {value: name, selected: name === locationFilter}, name)));
+    const reports = store.reports.filter((r) => (!locationFilter || locationLabel(r) === locationFilter)
+      && (filter === 'all' || (filter === 'reimbursed' ? r.status === 'reimbursed' : r.status !== 'reimbursed')));
     clear(listWrap);
     listWrap.setAttribute('aria-busy', 'false');
     if (!store.reports.length) {
@@ -47,10 +97,13 @@ function reportsList({ navigate }) {
       return;
     }
     if (!reports.length) {
-      listWrap.append(emptyState({ icon: 'folder', title: filter === 'open' ? 'Nothing open' : 'Nothing reimbursed yet', text: filter === 'open' ? 'Every report has been reimbursed.' : 'Reports land here once they are paid out.' }));
+      listWrap.append(emptyState({ icon: 'folder', title: 'No reports match these filters' }));
       return;
     }
-    listWrap.append(el('div.report-grid', {}, reports.map((r) => reportCard(r, all))));
+    const ids = new Set(reports.map(({id}) => id));
+    const total = totalsByCurrency(all.filter(({reportId}) => ids.has(reportId)));
+    listWrap.append(el('p.quiet-note', {}, `${reports.length} ${reports.length === 1 ? 'report' : 'reports'} · ${formatTotals(total, store.settings.baseCurrency)}`),
+      el('div.report-grid', {}, reports.map((r) => reportCard(r, all))));
   }
 
   function reportCard(r, expenses) {
@@ -59,10 +112,11 @@ function reportsList({ navigate }) {
     return el('a.report-card', { href: `#/reports/${r.id}` },
       el('div.row.between', {}, el('h3.report-card-title.truncate', {}, r.title), statusBadge(r.status)),
       el('div.report-card-total', {}, formatTotals(t.byCurrency, store.settings.baseCurrency)),
+      el('p.report-card-meta', {}, `${locationLabel(r)} · ${reportDay(r)} · Revision ${r.revision ?? 1}`),
       el('div.report-card-meta', {},
         `${t.count} expense${t.count === 1 ? '' : 's'}`,
         t.count ? `, ${t.withReceipt}/${t.count} with receipts` : '',
-        r.status === 'reimbursed' && r.reimbursedAt ? `, paid ${formatDate(new Date(r.reimbursedAt).toISOString().slice(0, 10))}` : ''),
+        r.status === 'reimbursed' && r.reimbursedAt ? `, paid ${localDate(r, r.reimbursedAt)}` : ''),
       el('ol.steps', { 'aria-label': `Status: ${STATUS_LABEL[r.status]}` }, REPORT_STATUSES.map((s, i) => el('li', { className: `step${i <= step ? ' done' : ''}`, 'aria-current': s === r.status ? 'step' : null }, el('span.visually-hidden', {}, STATUS_LABEL[s]))))
     );
   }
@@ -79,21 +133,25 @@ function reportsList({ navigate }) {
 function reportDetail({ navigate, id }) {
   const root = el('section.view.report-detail', { 'aria-labelledby': 'rep-title' });
   let alive = true;
+  let renderVersion = 0;
 
   async function render() {
+    const version = ++renderVersion;
     const report = store.report(id);
-    clear(root);
     if (!report) {
+      clear(root);
       root.append(el('a.back-link', { href: '#/reports', html: icon('chevL', 16, 2.2) }, 'Reports'),
         emptyState({ icon: 'folder', title: 'Report not found', text: 'It may have been deleted.' }));
       return;
     }
     let all = [];
     try { all = await store.loadAll(); } catch (err) { console.error(err); }
-    if (!alive) return;
+    if (!alive || version !== renderVersion) return;
+    clear(root);
     const expenses = reportExpenses(report, all);
     const t = reportTotals(report, expenses);
     const editable = isEditable(report);
+    const previous = report.revisions?.at(-1);
     const next = nextStatus(report.status);
     const missingReceipts = expenses.filter((e) => !e.receiptPath).length;
 
@@ -107,17 +165,20 @@ function reportDetail({ navigate, id }) {
         }
         try { await store.transitionReport(id, next); toast(`Report ${STATUS_LABEL[next].toLowerCase()}`); } catch (err) { console.error(err); toast('Couldn’t update the report', { icon: 'wifiOff' }); }
       },
-    }, transitionLabel(report.status));
+    }, previous && next === 'reimbursed' ? 'Record correction settled' : transitionLabel(report.status));
 
     const more = el('div.page-actions', {},
-      report.status === 'submitted' && el('button.btn.btn-ghost', { type: 'button', html: icon('undo', 16, 2.2), onclick: async () => { await store.transitionReport(id, 'draft').catch(() => toast('Couldn’t withdraw', { icon: 'wifiOff' })); toast('Report back in draft'); } }, 'Withdraw'),
+      report.status === 'submitted' && el('button.btn.btn-ghost', { type: 'button', html: icon('undo', 16, 2.2), onclick: async () => {
+        try { await store.transitionReport(id, 'draft'); toast('Report back in draft'); } catch (error) { toast(error.message); }
+      } }, 'Withdraw'),
+      report.status === 'reimbursed' && el('button.btn.btn-outline', { type: 'button', onclick: () => correctionForm(report) }, 'Start correction'),
       el('button.btn.btn-outline', { type: 'button', html: icon('sheet', 16, 2.2), onclick: () => {
         if (!expenses.length) { toast('Nothing to export', { icon: 'info' }); return; }
-        downloadBlob(new Blob([expensesToCSV(expenses, { categories: store.categories, reports: store.reports })], { type: 'text/csv;charset=utf-8' }), `${report.title.replace(/[^\w-]+/g, '-')}.csv`);
+        downloadCSV(reportCSV(report, expenses, store.categories, report.settlement));
       } }, 'CSV'),
       el('button.btn.btn-outline', { type: 'button', html: icon('printer', 16, 2.2), onclick: () => window.print() }, 'Print'),
-      el('button.icon-btn', { type: 'button', html: icon('pencil', 18, 2), 'aria-label': 'Edit report', title: 'Edit', onclick: () => openReportForm({ report }) }),
-      el('button.icon-btn.danger', { type: 'button', html: icon('trash', 18, 2), 'aria-label': 'Delete report', title: 'Delete', onclick: async () => {
+      editable && el('button.icon-btn', { type: 'button', html: icon('pencil', 18, 2), 'aria-label': 'Edit report', title: 'Edit', onclick: () => openReportForm({ report }) }),
+      editable && !previous && el('button.icon-btn.danger', { type: 'button', html: icon('trash', 18, 2), 'aria-label': 'Delete report', title: 'Delete', onclick: async () => {
         const ok = await confirmDialog({ title: 'Delete this report?', message: 'Its expenses are kept and go back to “not in a report”.', confirmLabel: 'Delete report' });
         if (!ok) return;
         try { await store.deleteReport(id); toast('Report deleted', { icon: 'trash' }); navigate('#/reports'); } catch (err) { console.error(err); toast('Couldn’t delete', { icon: 'wifiOff' }); }
@@ -131,7 +192,7 @@ function reportDetail({ navigate, id }) {
       return el('li', { className: `tl-step${i <= step ? ' done' : ''}${s === report.status ? ' current' : ''}`, 'aria-current': s === report.status ? 'step' : null },
         el('span.tl-dot', { 'aria-hidden': 'true' }),
         el('span.tl-label', {}, STATUS_LABEL[s]),
-        el('span.tl-date', {}, i <= step && at ? formatDate(new Date(at).toISOString().slice(0, 10)) : ''));
+        el('span.tl-date', {}, i <= step && at ? localDate(report, at) : ''));
     }));
 
     root.append(
@@ -139,7 +200,8 @@ function reportDetail({ navigate, id }) {
       el('div.page-head', {},
         el('div', {},
           el('div.row', {}, el('h1.page-title', { id: 'rep-title' }, report.title), statusBadge(report.status)),
-          el('p.page-sub', {}, report.notes || `Created ${formatDate(new Date(report.createdAt).toISOString().slice(0, 10))}`)),
+          el('p.page-sub', {}, `${locationLabel(report)} · ${reportDay(report)} · Revision ${report.revision ?? 1}`),
+          report.notes && el('p.page-sub', {}, report.notes)),
         more),
       el('div.report-summary.card', {},
         el('div.report-total', {}, el('span.label', {}, 'Total'), el('span.value', {}, formatTotals(t.byCurrency, store.settings.baseCurrency))),
@@ -148,7 +210,10 @@ function reportDetail({ navigate, id }) {
           fact('circleCheck', `${t.reconciled}/${t.count}`, 'reconciled'),
           fact('layers', String(t.count), t.count === 1 ? 'expense' : 'expenses')),
         timeline),
-      !editable && el('div.banner', {}, el('span', { html: icon('info', 15, 2.2) }), el('span.grow', {}, 'This report has been submitted. Withdraw it to add or remove expenses.')),
+      !editable && el('div.banner', {}, el('span', { html: icon('info', 15, 2.2) }), el('span.grow', {},
+        report.status === 'submitted' ? 'Withdraw this report to edit its expenses.' : report.status === 'approved'
+          ? 'This report is approved. Record reimbursement once it has been paid.' : 'This report is locked. Start a correction to change expenses.')),
+      previous && revisionHistory(report, expenses, previous),
       el('div.card', {},
         sectionHead('Expenses', editable && el('button.btn.btn-outline.btn-sm', { type: 'button', html: icon('plus', 14, 2.2), onclick: () => openAddExpenses(report, all) }, 'Add expenses')),
         expenses.length
@@ -199,22 +264,33 @@ function reportDetail({ navigate, id }) {
 export function openReportForm({ report = null, onSaved = null } = {}) {
   const title = el('input.input', { type: 'text', value: report?.title || '', placeholder: suggestReportTitle(monthKey()), maxlength: 80 });
   const notes = el('textarea.textarea', { rows: 2, placeholder: 'Purpose, cost centre, trip' }, report?.notes || '');
+  const location = el('input.input', {type: 'text', name: 'location', value: report?.location || '', maxlength: 80, list: 'report-locations'});
+  const timeZone = el('input.input', {type: 'text', name: 'timeZone', value: report?.timeZone || '', list: 'expense-time-zones', spellcheck: false});
+  const known = new Map(store.reports.filter((item) => item.location).map((item) => [item.location, item.timeZone]));
+  const zones = Intl.supportedValuesOf?.('timeZone') ?? ['America/Los_Angeles', 'Asia/Tokyo', 'Europe/London'];
+  location.addEventListener('change', () => { if (known.has(location.value)) timeZone.value = known.get(location.value); });
+  const feedback = el('p.muted', {role: 'status'});
   const save = el('button.btn.btn-primary', { type: 'submit' }, report ? 'Save' : 'Create report');
   const form = el('form', {
     onsubmit: async (e) => {
       e.preventDefault();
       save.disabled = true;
       try {
-        const data = { title: title.value.trim() || title.placeholder, notes: notes.value.trim() };
+        const data = { title: title.value.trim() || title.placeholder, notes: notes.value.trim(),
+          location: location.value, timeZone: timeZone.value };
         const saved = report ? await store.updateReport(report.id, data) : await store.createReport(data);
         modal.close();
         toast(report ? 'Report updated' : 'Report created');
         onSaved?.(saved);
-      } catch (err) { console.error(err); save.disabled = false; toast('Couldn’t save', { icon: 'wifiOff' }); }
+      } catch (err) { save.disabled = false; feedback.textContent = err.message; }
     },
   },
     field('Title', title),
+    el('div.field-row', {}, field('Location', location), field('IANA time zone', timeZone)),
+    el('datalist', {id: 'report-locations'}, ...[...known.keys()].map((name) => el('option', {value: name}))),
+    el('datalist', {id: 'expense-time-zones'}, ...zones.map((zone) => el('option', {value: zone}))),
     field('Notes', notes, { hint: '(optional)' }),
+    feedback,
     el('div.row.end', {}, el('button.btn.btn-ghost', { type: 'button', onclick: () => modal.close() }, 'Cancel'), save));
   const modal = openModal({ title: report ? 'Edit report' : 'New report', content: form });
   return modal;

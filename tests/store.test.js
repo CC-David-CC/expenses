@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { Store, KV_KEYS, monthPath, STATEMENTS_PATH, REPORTS_PATH, RECEIPTS_DIR } from '../src/lib/store.js';
 import { fakePuter, readJsonFile } from './helpers/fake-puter.js';
+import { reportDay, settlementDifference } from '../src/lib/reports.js';
+import { reportCSV } from '../src/lib/export.js';
 
 let sdk;
 let store;
@@ -75,7 +77,7 @@ describe('receipts', () => {
   it('stores the file under the receipts folder, keyed by expense id', async () => {
     const file = new File(['data'], 'photo.JPG', { type: 'image/jpeg' });
     const meta = await store.saveReceipt('abc', file);
-    expect(meta.receiptPath).toBe(`${RECEIPTS_DIR}/abc.jpg`);
+    expect(meta.receiptPath).toMatch(new RegExp(`^${RECEIPTS_DIR}/abc\\.[a-z0-9]+\\.jpg$`));
     expect(meta.receiptMime).toBe('image/jpeg');
     const write = sdk._calls.find((c) => c.name === 'fs.write' && c.args[0] === meta.receiptPath);
     expect(write.args[1]).toMatchObject({ createMissingParents: true });
@@ -84,6 +86,45 @@ describe('receipts', () => {
 });
 
 describe('reports', () => {
+  it('preserves a settled report with its original receipt through a numbered correction', async () => {
+    const inbox = await store.createReport({title: 'Draft intake'});
+    const target = await store.createReport({title: 'West trip', location: 'Los Angeles', timeZone: 'America/Los_Angeles'});
+    const east = await store.createReport({title: 'East trip', location: 'Tokyo', timeZone: 'Asia/Tokyo'});
+    const instant = new Date('2026-12-01T00:30:00Z');
+    expect(reportDay(target, instant)).toBe('2026-11-30');
+    expect(reportDay(east, instant)).toBe('2026-12-01');
+    const entry = await store.addExpense({merchant: 'Fixture', amount: 100, currency: 'USD', date: '2026-11-30', reportId: inbox.id});
+    const original = await store.saveReceipt(entry.id, new File(['original'], 'r.png', {type: 'image/png'}));
+    await store.updateExpense(entry.id, original);
+    await store.setReport([entry.id], target.id);
+    const {added: [line]} = await store.addStatementLines([{amount: 100, currency: 'USD', date: '2026-11-30'}]);
+    await store.matchLine(line.id, entry.id);
+    for (const stage of ['submitted', 'approved', 'reimbursed']) await store.transitionReport(target.id, stage);
+
+    await expect(store.updateExpense(entry.id, { amount: 70 })).rejects.toThrow('locked');
+    await expect(store.setReport([entry.id], inbox.id)).rejects.toThrow('locked');
+    await expect(store.deleteExpense(entry.id)).rejects.toThrow('locked');
+    const first = store.report(target.id);
+    const firstExport = reportCSV(first, store.allExpenses(), store.categories, first.settlement);
+    await expect(store.startCorrection(target.id, ' ')).rejects.toThrow('reason');
+    const correction = await store.startCorrection(target.id, 'Duplicate item on the receipt');
+    const replacement = await store.saveReceipt(entry.id, new File(['updated'], 'r.png', {type: 'image/png'}));
+    expect(replacement.receiptPath).not.toBe(original.receiptPath);
+    await store.updateExpense(entry.id, { ...replacement, amount: 70 });
+    const before = correction.revisions[0];
+    expect(correction).toMatchObject({ status: 'draft', revision: 2 });
+    expect(before.expenses[0]).toMatchObject({reconciled: true, statementLineId: line.id});
+    expect(store.getExpense(entry.id)).toMatchObject({reconciled: false, statementLineId: null});
+    expect(store.statementLine(line.id).matchedExpenseId).toBeNull();
+    expect(await (await store.readReceipt(before.expenses[0].receiptPath)).text()).toBe('original');
+    expect(await (await store.readReceipt(store.getExpense(entry.id).receiptPath)).text()).toBe('updated');
+    expect(reportCSV(correction, store.allExpenses(), store.categories, before)).toEqual(firstExport);
+    expect([...settlementDifference(store.allExpenses(), before)]).toEqual([['USD', -30]]);
+    await expect(store.deleteReport(target.id)).rejects.toThrow('reimbursement history');
+    for (const stage of ['submitted', 'approved', 'reimbursed']) await store.transitionReport(target.id, stage);
+    expect(reportCSV(store.report(target.id), [], [], store.report(target.id).settlement).text).toContain('70.00');
+  });
+
   it('lives in a file, not KV, and moves through its lifecycle', async () => {
     const r = await store.createReport({ title: 'Trip' });
     expect(sdk._files.has(REPORTS_PATH)).toBe(true);

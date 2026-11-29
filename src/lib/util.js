@@ -68,7 +68,7 @@ export function safeFilename(name, fallback = 'file') {
 
 export function extensionFor(mime, name = '') {
   const fromName = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
-  if (fromName && fromName.length <= 5) return fromName;
+  if (/^[a-z0-9_]{1,5}$/.test(fromName)) return fromName;
   const map = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/heic': 'heic', 'image/gif': 'gif', 'application/pdf': 'pdf' };
   return map[mime] || 'bin';
 }
