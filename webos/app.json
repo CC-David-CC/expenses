@@ -1,0 +1,8 @@
+{
+  "id": "expenses",
+  "name": "Expenses",
+  "entry": "index.mjs",
+  "extension": ".expensebook",
+  "schema": "expenses/1",
+  "scopedStorage": true
+}

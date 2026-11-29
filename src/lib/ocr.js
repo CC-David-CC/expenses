@@ -138,6 +138,7 @@ function messageText(res) {
  * Resolves to { result, source, rawText } where source is 'vision' or 'ocr'.
  */
 export async function runReceiptOcr(file, { categories, baseCurrency, model = DEFAULT_OCR_MODEL, sdk = globalThis.puter, now = new Date() } = {}) {
+  if (import.meta.env?.PROD) throw Error('Online receipt reading is unavailable.');
   const prompt = buildOcrPrompt({ categories, baseCurrency });
   let lastError = null;
   try {

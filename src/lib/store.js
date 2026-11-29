@@ -534,4 +534,5 @@ export class Store extends EventTarget {
   }
 }
 
-export const store = new Store();
+import {workspace} from './workspace.js';
+export const store = import.meta.env?.PROD ? new Store(()=>workspace) : new Store();

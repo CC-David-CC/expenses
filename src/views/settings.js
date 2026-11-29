@@ -14,10 +14,11 @@ import { openCapture } from '../ui/capture.js';
 
 /** Inside the Puter desktop the host owns the session, so no sign-out is offered. */
 export function canSignOut(sdk = globalThis.puter) {
-  return sdk?.env !== 'app';
+  return !import.meta.env?.PROD && sdk?.env !== 'app';
 }
 
 export async function confirmSignOut() {
+  if (import.meta.env?.PROD) return;
   const ok = await confirmDialog({ title: 'Sign out?', message: 'Your data stays in your Puter account. Sign back in anytime.', confirmLabel: 'Sign out', danger: false });
   if (!ok) return;
   try { puter.auth.signOut(); } catch { /* ignore */ }
@@ -55,8 +56,8 @@ export function settingsView() {
           el('div.grow', {}, el('div.title', {}, 'Categories'), el('div.sub', {}, `${store.categories.length} categories`)),
           el('span', { html: icon('chevR', 18), style: { color: 'var(--ink-3)' } }))),
 
-      el('h2.section-title', {}, 'AI receipt reading'),
-      el('div.settings-list', {},
+      !import.meta.env?.PROD && el('h2.section-title', {}, 'AI receipt reading'),
+      !import.meta.env?.PROD && el('div.settings-list', {},
         el('div.settings-row', {},
           el('div.grow', {}, el('div.title', {}, 'Read receipts automatically'), el('div.sub', {}, 'Run OCR when a receipt is captured. Off means every field is typed by hand.')),
           switchEl(s.autoOcr, (v) => store.updateSettings({ autoOcr: v }).then(render))),
@@ -70,7 +71,7 @@ export function settingsView() {
         el('button.settings-row.clickable', { type: 'button', onclick: async () => {
           try { exportJSONFile(await store.exportAll()); } catch (err) { console.error(err); toast('Couldn’t export', { icon: 'wifiOff' }); }
         } }, el('span', { html: icon('fileDown', 20, 1.8) }), el('div.grow', {}, el('div.title', {}, 'Export backup'), el('div.sub', {}, 'Everything except receipt images, as one JSON file'))),
-        el('button.settings-row.clickable', { type: 'button', onclick: importBackup }, el('span', { html: icon('fileUp', 20, 1.8) }), el('div.grow', {}, el('div.title', {}, 'Restore backup'), el('div.sub', {}, 'Replaces your current data with a backup file'))),
+        !import.meta.env?.PROD && el('button.settings-row.clickable', { type: 'button', onclick: importBackup }, el('span', { html: icon('fileUp', 20, 1.8) }), el('div.grow', {}, el('div.title', {}, 'Restore backup'), el('div.sub', {}, 'Replaces your current data with a backup file'))),
         s.sampleData
           ? el('button.settings-row.clickable', { type: 'button', onclick: async () => {
             const ok = await confirmDialog({ title: 'Wipe sample data?', message: 'Everything is removed and you set up your own expenses from scratch.', confirmLabel: 'Wipe sample data' });
@@ -78,7 +79,7 @@ export function settingsView() {
             try { await wipeSampleData(store); location.hash = '#/'; openOnboarding({ onCapture: () => openCapture() }); } catch (err) { console.error(err); toast('Couldn’t wipe', { icon: 'wifiOff' }); }
           } }, el('span', { html: icon('sparkle', 20, 1.8) }), el('div.grow', {}, el('div.title', {}, 'Wipe sample data'), el('div.sub', {}, 'Start fresh with your own expenses')))
           : el('button.settings-row.clickable', { type: 'button', onclick: async () => {
-            const ok = await confirmDialog({ title: 'Delete everything?', message: 'All expenses, receipts, reports and statements in this app are permanently deleted from your Puter account.', confirmLabel: 'Delete everything' });
+            const ok = await confirmDialog({ title: 'Delete everything?', message: 'All expenses, receipts, reports and statements in this app are permanently deleted from this expense book.', confirmLabel: 'Delete everything' });
             if (!ok) return;
             try { await store.wipeAll({ keepSettings: { onboarded: true } }); toast('All data deleted', { icon: 'trash' }); location.hash = '#/'; } catch (err) { console.error(err); toast('Couldn’t delete', { icon: 'wifiOff' }); }
           } }, el('span', { html: icon('trash', 20, 1.8), style: { color: 'var(--critical)' } }), el('div.grow', {}, el('div.title', { style: { color: 'var(--critical)' } }, 'Delete all data'), el('div.sub', {}, 'Cannot be undone')))),
@@ -86,10 +87,10 @@ export function settingsView() {
       el('h2.section-title', {}, 'Account'),
       el('div.settings-list', {},
         el('div.settings-row', {}, el('span.user-avatar', { 'aria-hidden': 'true' }, (store.user?.username || 'P').charAt(0).toUpperCase()),
-          el('div.grow', {}, el('div.title', {}, store.user?.username || 'Puter user'), el('div.sub', {}, store.user?.email || 'Signed in with Puter')),
+          el('div.grow', {}, el('div.title', {}, store.user?.username || 'Puter user'), el('div.sub', {}, store.user?.email || 'Current WebOS workspace')),
           canSignOut() && el('button.btn.btn-outline.btn-sm', { type: 'button', html: icon('logout', 14, 2.2), onclick: confirmSignOut }, 'Sign out'))),
 
-      el('p.small.muted', { style: { textAlign: 'center', margin: '8px 0 24px' } }, 'Expenses stores everything in your own Puter account. Powered by ',
+      !import.meta.env?.PROD && el('p.small.muted', { style: { textAlign: 'center', margin: '8px 0 24px' } }, 'Expenses stores everything in your own Puter account. Powered by ',
         el('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noopener' }, 'Puter'), '.')
     );
   }

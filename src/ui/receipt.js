@@ -66,15 +66,15 @@ export function openReceiptViewer(exp) {
       body.append(el('div.empty', {},
         el('div.empty-icon', { html: icon('imageOff', 26) }),
         el('h3', {}, 'Couldn’t load this receipt'),
-        el('p', {}, 'The file may have been moved or deleted from your Puter drive.')
+        el('p', {}, 'The receipt could not be read from this expense book.')
       ));
       return;
     }
     if (isPdf(exp)) {
       body.append(
-        el('iframe.receipt-pdf', { src: url, title: 'Receipt PDF' }),
+        !import.meta.env?.PROD && el('iframe.receipt-pdf', { src: url, title: 'Receipt PDF' }),
         el('p.small.muted', { style: { textAlign: 'center', marginTop: '10px' } },
-          el('a', { href: url, target: '_blank', rel: 'noopener' }, 'Open in a new tab'))
+          el('a', { href: url, target: '_blank', rel: 'noopener' }, 'Open PDF receipt in a new tab'))
       );
       return;
     }

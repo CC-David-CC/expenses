@@ -104,7 +104,7 @@ function captureOne(file, { label, onSaved }) {
     };
     cancel.onclick = () => { aborted = true; modal.close(); };
 
-    if (!store.settings.autoOcr) { skip.click(); return; }
+    if (import.meta.env?.PROD || !store.settings.autoOcr) { skip.click(); return; }
 
     runReceiptOcr(file, { categories: store.categories, baseCurrency: store.settings.baseCurrency, model: store.settings.ocrModel })
       .then(({ result, source }) => {
