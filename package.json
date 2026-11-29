@@ -1,7 +1,7 @@
 {
   "name": "expenses",
   "version": "1.0.0",
-  "description": "Expenses: receipt capture with AI OCR, expense reports, and reconciliation, on Puter",
+  "description": "Manual expense reports and embedded receipts in WebOS My files.",
   "type": "module",
   "private": true,
   "scripts": {
@@ -13,7 +13,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/HeyPuter/expenses.git"
+    "url": "git+https://github.com/CC-David-CC/expenses.git"
   },
   "dependencies": {
     "lucide": "^1.28.0"
