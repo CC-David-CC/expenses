@@ -91,14 +91,15 @@ export function formatDate(iso, opts = {}) {
 }
 
 /** Today / Yesterday / weekday for the current week / short date otherwise. */
-export function friendlyDay(iso, now = new Date()) {
-  const diff = daysBetween(iso, todayISO(now));
+export function friendlyDay(iso, now = new Date(), timeZone) {
+  const today = todayISO(now, timeZone);
+  const diff = daysBetween(iso, today);
   if (diff === 0) return 'Today';
   if (diff === 1) return 'Yesterday';
   const d = parseISO(iso);
   if (!d) return iso;
   if (diff > 1 && diff < 7) return d.toLocaleDateString(undefined, { weekday: 'long' });
-  const sameYear = d.getFullYear() === now.getFullYear();
+  const sameYear = iso.slice(0, 4) === today.slice(0, 4);
   return d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: sameYear ? undefined : 'numeric' });
 }
 

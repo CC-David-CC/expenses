@@ -74,7 +74,7 @@ export function expenseRow(exp, { onClick = null, trail = null, showDate = true,
 }
 
 /** Expenses grouped under day headings with a per-day total. */
-export function expenseListByDay(expenses, rowOpts = {}, { totals = true } = {}) {
+export function expenseListByDay(expenses, rowOpts = {}, { totals = true, timeZone } = {}) {
   const groups = groupBy(expenses, (e) => e.date);
   const frag = document.createDocumentFragment();
   for (const [date, items] of groups) {
@@ -82,7 +82,7 @@ export function expenseListByDay(expenses, rowOpts = {}, { totals = true } = {})
     for (const e of items) byCur.set(e.currency, (byCur.get(e.currency) || 0) + e.amount);
     frag.append(
       el('div.list-group-head', {},
-        el('span', {}, friendlyDay(date)),
+        el('span', {}, friendlyDay(date, undefined, timeZone)),
         totals && el('span.num', {}, [...byCur].map(([c, a]) => formatMoney(a, c)).join(' + '))
       ),
       el('div.list', {}, items.map((e) => expenseRow(e, typeof rowOpts === 'function' ? rowOpts(e) : { ...rowOpts, showDate: false })))

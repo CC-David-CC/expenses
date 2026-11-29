@@ -188,7 +188,8 @@ function reportDetail({ navigate, id }) {
 
     const step = REPORT_STATUSES.indexOf(report.status);
     const timeline = el('ol.timeline', { 'aria-label': 'Report progress' }, REPORT_STATUSES.map((s, i) => {
-      const at = { submitted: report.submittedAt, approved: report.approvedAt, reimbursed: report.reimbursedAt, draft: report.createdAt }[s];
+      const at = { submitted: report.submittedAt, approved: report.approvedAt, reimbursed: report.reimbursedAt,
+        draft: previous?.correctedAt ?? report.createdAt }[s];
       return el('li', { className: `tl-step${i <= step ? ' done' : ''}${s === report.status ? ' current' : ''}`, 'aria-current': s === report.status ? 'step' : null },
         el('span.tl-dot', { 'aria-hidden': 'true' }),
         el('span.tl-label', {}, STATUS_LABEL[s]),
@@ -222,7 +223,7 @@ function reportDetail({ navigate, id }) {
             trail: el('div.trail', {}, el('div.amount', {}, formatMoney(e.amount, e.currency)),
               editable && el('button.icon-btn', { type: 'button', html: icon('x', 16, 2.2), 'aria-label': `Remove ${e.merchant} from report`, title: 'Remove from report',
                 onclick: (ev) => { ev.stopPropagation(); store.setReport([e.id], null).then(() => toast('Removed from report')).catch(() => toast('Couldn’t remove', { icon: 'wifiOff' })); } })),
-          }))
+          }), {timeZone: report.timeZone})
           : emptyState({ icon: 'receipt', title: 'No expenses in this report', text: editable ? 'Add expenses you have already captured, or capture new ones and pick this report when saving.' : '', action: editable ? { label: 'Add expenses', icon: 'plus', onClick: () => openAddExpenses(report, all) } : null }))
     );
   }
@@ -242,7 +243,7 @@ function reportDetail({ navigate, id }) {
       list.append(expenseListByDay(candidates, (e) => ({
         onClick: () => { if (picked.has(e.id)) picked.delete(e.id); else picked.add(e.id); addBtn.disabled = !picked.size; addBtn.textContent = picked.size ? `Add ${picked.size}` : 'Add'; renderList(); },
         showDate: false, selected: picked.has(e.id), onToggle: (on) => { if (on) picked.add(e.id); else picked.delete(e.id); addBtn.disabled = !picked.size; addBtn.textContent = picked.size ? `Add ${picked.size}` : 'Add'; renderList(); },
-      }), { totals: false }));
+      }), { totals: false, timeZone: report.timeZone }));
     };
     renderList();
     addBtn.onclick = async () => {

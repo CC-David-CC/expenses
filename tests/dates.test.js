@@ -3,6 +3,12 @@ import { parseLooseDate, detectDayFirst, isValidISO, daysBetween, addDays, month
 
 const now = new Date(2026, 7, 26); // 26 Aug 2026
 
+it('labels the same expense day against the calendar of its report', () => {
+  const midnight = new Date('2026-12-01T00:30:00Z');
+  expect(friendlyDay('2026-11-30', midnight, 'America/Los_Angeles')).toBe('Today');
+  expect(friendlyDay('2026-11-30', midnight, 'Asia/Tokyo')).toBe('Yesterday');
+});
+
 describe('parseLooseDate', () => {
   it('accepts ISO and ISO-like dates', () => {
     expect(parseLooseDate('2026-08-03')).toBe('2026-08-03');
