@@ -2,7 +2,7 @@
 
 Capture a receipt image, enter the merchant and amount, assign the expense to a report, and reopen the report and its receipt in **Office → Expenses**. The editor also supports manual statement reconciliation.
 
-Use **Save As** to create an editable `.expensebook` in **My files**. For signed-in projects, PostgreSQL keeps the accepted report, expense, and statement facts. Opening or downloading a project generates the editable file for that revision with the original receipts. Anon files last for the guest session. Receipt amounts are entered manually. The WebOS editor uses Rust/Wasm to validate expense records and resolve receipt references on Open and Save. The editor and report controls use JavaScript.
+Signed in, use **Save** and **Open** in Expenses. PostgreSQL keeps the accepted report, expense, and statement facts. **Download** generates an editable `.expensebook` with the original receipts. **Open from My files** opens an existing named book. Anon files last for the guest session. Receipt amounts are entered manually. The WebOS editor uses Rust/Wasm to validate expense records and resolve receipt references on Open and Save. The editor and report controls use JavaScript.
 
 ## Expense report corrections
 

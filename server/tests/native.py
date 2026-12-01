@@ -11,7 +11,7 @@ from uuid import uuid4
 import psycopg
 
 
-def replay(database, starter, final, accounting=None):
+def replay(database, starter, final, accounting=None, *, catalog=False, ledger_catalog=False):
     if not database.startswith('webos_qa_expenses'):
         raise ValueError('Use an isolated Expenses database')
     checks=[]
@@ -52,13 +52,30 @@ def replay(database, starter, final, accounting=None):
         def ref(row):
             return f'{row[0]}.{row[1]}'
 
+        def schema(path):
+            if catalog and path.endswith('.expensebook'):
+                return 'webos_expense'
+            if ledger_catalog and path.endswith('.accountingbook'):
+                return 'webos_accounting'
+            return None
+
+        def catalog_info(row):
+            item,_,token,digest,size=row[:5]
+            return item,int(token.rsplit('.',1)[1]),digest,size,True
+
         def save(path,document,prior=None):
             body=json.dumps(document,ensure_ascii=False).encode()
+            if owner_schema:=schema(path):
+                return catalog_info(sql(f'SELECT * FROM {owner_schema}.save_project(%s,%s,%s,%s)',
+                    (prior[0] if prior else uuid4(),path,ref(prior) if prior else None,body)).fetchone())
             return sql('SELECT * FROM webos_files.accept_transfer(%s,%s,%s,%s,%s)',
                        ([path],prior[2] if prior else None,body,sha256(body).hexdigest(),ref(prior) if prior else None)).fetchone()
 
         def opened(path,row):
-            binary,=sql('SELECT webos_files.open_generated(%s,%s,%s)',([path],row[0],row[1])).fetchone()
+            if owner_schema:=schema(path):
+                binary,=sql(f'SELECT body FROM {owner_schema}.open_project(%s,%s)',(row[0],ref(row))).fetchone()
+            else:
+                binary,=sql('SELECT webos_files.open_generated(%s,%s,%s)',([path],row[0],row[1])).fetchone()
             assert row[2]==sha256(binary).hexdigest() and row[3]==len(binary)
             return json.loads(binary)
 
@@ -87,13 +104,22 @@ def replay(database, starter, final, accounting=None):
             for key,name in [('expense','Office Supplies and Software'),('payable','Accounts Payable'),('bank','Checking')]}
 
         def connect(source,target,name=path,currency='USD'):
+            if catalog or ledger_catalog:
+                return sql('SELECT webos_expense.route_catalog_ledger(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                    (team,None if catalog else [name],source[0] if catalog else None,ref(source),
+                     None if ledger_catalog else [ledger_path],target[0] if ledger_catalog else None,
+                     ref(target),ledger_book,currency,json.dumps(mapped))).fetchone()[0]
             return sql('SELECT webos_expense.route_ledger(%s,%s,%s,%s,%s,%s,%s,%s)',
                        (team,[name],ref(source),[ledger_path],ref(target),ledger_book,currency,json.dumps(mapped))).fetchone()[0]
 
         def journals():
+            if catalog:
+                return sql('SELECT webos_expense.catalog_ledger_status(%s,%s)',(team,start[0])).fetchone()[0][0]['receipts']
             return sql('SELECT webos_expense.ledger_status(%s,%s)',(team,[path])).fetchone()[0][0]['receipts']
 
         def ledger_head():
+            if ledger_catalog:
+                return catalog_info(sql('SELECT * FROM webos_accounting.open_project(%s,NULL)',(closed[0],)).fetchone())
             return sql('SELECT * FROM webos_files.file_info(%s)',([ledger_path],)).fetchone()
 
         def advance():
@@ -132,6 +158,9 @@ def replay(database, starter, final, accounting=None):
             sql('SELECT webos_teams.set_worker(%s,%s,true)',(team,worker[0]))
             start=save(path,starter)
             check('The starter ZIP becomes a generated signed edition',start[4] and opened(path,start)==starter)
+            if catalog:
+                check('The catalog lists the exact saved revision',
+                    (start[0],path,ref(start),start[2]) in [row[:4] for row in sql('SELECT * FROM webos_expense.list_projects(NULL)')])
             closed=save(ledger_path,accounts)
             reject('Currency mismatch cannot attach a different Accounting book','22023',lambda:connect(start,closed,currency='GBP'))
             route=connect(start,closed)
@@ -194,7 +223,7 @@ def replay(database, starter, final, accounting=None):
             reject('Files cannot read raw expense facts','42501',lambda:sql('SELECT * FROM webos_expense.field_fact'))
 
         with session(worker):
-            reject('Another preview account cannot open the owner’s edition','WF409',lambda:opened(path,done))
+            reject('Another preview account cannot open the owner’s edition','WF404' if catalog else 'WF409',lambda:opened(path,done))
             reject('Worker cannot inspect the manager’s Accounting receipts','42501',journals)
         with session(outsider):
             reject('An ordinary account cannot write the protected project type','42501',lambda:save('Unenrolled.expensebook',starter))
