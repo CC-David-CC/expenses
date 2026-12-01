@@ -2,13 +2,17 @@
 
 Capture a receipt image, enter the merchant and amount, assign the expense to a report, and reopen the report and its receipt in **Office → Expenses**. The editor also supports manual statement reconciliation.
 
-Use **Save As** to create an editable `.expensebook` in **My files**. The project contains report and expense records and the associated receipt bytes. Signed-in files belong to the owner's workspace. Anon files last for the guest session. Receipt amounts are entered manually. The WebOS editor uses Rust/Wasm to validate expense records and resolve receipt references on Open and Save. The editor and report controls use JavaScript.
+Use **Save As** to create an editable `.expensebook` in **My files**. For signed-in projects, PostgreSQL keeps the accepted report, expense, and statement facts. Opening or downloading a project generates the editable file for that revision with the original receipts. Anon files last for the guest session. Receipt amounts are entered manually. The WebOS editor uses Rust/Wasm to validate expense records and resolve receipt references on Open and Save. The editor and report controls use JavaScript.
 
 ## Expense report corrections
 
 Assign expenses to draft reports. Record submission, approval, and reimbursement locally. A reimbursed report locks its expenses. **Start correction** creates a numbered draft with a reason and keeps the prior CSV, totals, and receipt bytes available in **Reimbursement history**. Review the difference by currency before recording the correction as settled.
 
-Set a location and IANA time zone on a report to use its local calendar for expense dates and reimbursements. Filter Reports by location. The CSV identifies the report revision, location, time zone, currency, and local reimbursement date. **My files** holds the complete editable `.expensebook` with receipts and revision history.
+Set a location and IANA time zone on a report to use its local calendar for expense dates and reimbursements. Filter Reports by location. The CSV identifies the report revision, location, time zone, currency, and local reimbursement date.
+
+## Accounting posting
+
+A signed-in business manager can open a saved Expenses project and use **Accounting posting** to select a saved Accounting book for the same currency. Choose the expense, payable, and settlement accounts. Confirm that any prior approvals and reimbursements are already reflected in the chosen book. New approvals create payables. Reimbursements clear those payables, and later corrections post the difference. Use **Refresh journal receipts** to check which events reached Accounting.
 
 ## Build
 

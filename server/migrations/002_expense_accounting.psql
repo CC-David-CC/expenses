@@ -1,0 +1,217 @@
+BEGIN;
+
+CREATE TABLE webos_expense.accounting_origin (
+    business uuid REFERENCES webos_teams.business,
+    portable_id text,
+    owner_subject text NOT NULL, item uuid NOT NULL,
+    PRIMARY KEY(business,portable_id),
+    UNIQUE(owner_subject,item),
+    FOREIGN KEY(owner_subject,item) REFERENCES webos_files.item
+);
+CREATE TABLE webos_expense.correction (
+    event uuid PRIMARY KEY REFERENCES webos_accounting.event,
+    prior_event uuid NOT NULL REFERENCES webos_accounting.event,
+    CHECK(event<>prior_event)
+);
+ALTER TABLE webos_expense.accounting_origin ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_expense.correction ENABLE ROW LEVEL SECURITY;
+
+-- A correction issues only the difference against the last settled revision.
+-- The union of both editions includes currencies that were removed entirely.
+CREATE FUNCTION webos_expense.ledger_entries(doc jsonb,code text)
+RETURNS TABLE(source_key text,report_id text,report_revision integer,phase text,day date,units bigint,title text,signature text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH reports AS MATERIALIZED (
+        SELECT r AS report,r->>'id' AS id,coalesce((r->>'revision')::integer,1) AS revision,
+            r->>'status' AS status,coalesce(r->>'timeZone','UTC') AS zone
+        FROM webos_expense.reports(doc) r WHERE r->>'status' IN ('approved','reimbursed')
+    ), amounts AS (
+        SELECT r.*,p.current-p.previous AS units,p.current_rows+p.previous_rows AS count
+        FROM reports r CROSS JOIN LATERAL (
+           SELECT
+              coalesce((SELECT sum(webos_expense.minor_units(e.body->'amount',code)) FROM webos_expense.live_expenses(doc) e
+                  WHERE e.body->>'reportId'=r.id AND e.body->>'currency'=code),0)::bigint AS current,
+              coalesce((SELECT sum(webos_expense.minor_units(e->'amount',code)) FROM jsonb_array_elements(
+                  r.report->'revisions'->(r.revision-2)->'expenses') e WHERE e->>'currency'=code AND r.revision>1),0)::bigint AS previous,
+              (SELECT count(*) FROM webos_expense.live_expenses(doc) e
+                  WHERE e.body->>'reportId'=r.id AND e.body->>'currency'=code) AS current_rows,
+              (SELECT count(*) FROM jsonb_array_elements(r.report->'revisions'->(r.revision-2)->'expenses') e
+                  WHERE e->>'currency'=code AND r.revision>1) AS previous_rows
+        ) p
+    ), facts AS (
+        SELECT a.*,f.phase,CASE WHEN a.report->>f.field ~ '^[1-9][0-9]{0,14}$'
+            AND (a.report->>f.field)::numeric<=253402300799999
+            THEN (to_timestamp((a.report->>f.field)::double precision/1000) AT TIME ZONE a.zone)::date END AS day
+        FROM amounts a CROSS JOIN (VALUES('approval','approvedAt'),('settlement','reimbursedAt')) f(phase,field)
+        WHERE a.count>0 AND (f.phase='approval' OR a.status='reimbursed')
+    )
+    SELECT 'expense-'||phase||':'||id||':'||revision,id,revision,phase,day,units,report->>'title',
+        encode(sha256(convert_to(jsonb_build_array(code,day,units,report->'title',report->'location',report->'timeZone')::text,'UTF8')),'hex')
+    FROM facts
+$$;
+
+CREATE FUNCTION webos_expense.route_ledger(team uuid,src text[],source_revision text,
+    dst text[],destination_revision text,book_id text,currency_code text,accounts jsonb)
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE signed_subject text:=webos_teams.document_actor('expenses','replace'); source_file record; dest_file record;
+    source_project_id uuid; dest_project_id uuid; native_id text; dest_book bigint; link webos_accounting.route;
+BEGIN
+    IF signed_subject IS DISTINCT FROM webos_teams.manager(team) THEN RAISE EXCEPTION 'Expenses manager required' USING ERRCODE='42501'; END IF;
+    IF coalesce(currency_code,'') !~ '^[A-Z]{3}$' OR jsonb_typeof(accounts) IS DISTINCT FROM 'object'
+        OR (SELECT array_agg(key ORDER BY key COLLATE "C") FROM jsonb_each(accounts)) IS DISTINCT FROM ARRAY['bank','expense','payable']
+        OR (SELECT count(DISTINCT value) FROM jsonb_each_text(accounts))<>3 OR
+        EXISTS(SELECT FROM jsonb_each(accounts) WHERE jsonb_typeof(value)<>'string') THEN
+        RAISE EXCEPTION 'Choose distinct expense, payable and settlement accounts' USING ERRCODE='22023';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO source_file FROM webos_files.file_info(src);
+    SELECT * INTO dest_file FROM webos_files.file_info(dst);
+    IF source_file.id IS NULL OR dest_file.id IS NULL
+        OR source_file.id::text||'.'||source_file.ordinal IS DISTINCT FROM source_revision
+        OR dest_file.id::text||'.'||dest_file.ordinal IS DISTINCT FROM destination_revision THEN
+        RAISE EXCEPTION 'Reopen both saved projects before connecting Accounting' USING ERRCODE='WF409';
+    END IF;
+    native_id:=webos_teams.native_key('expenses',signed_subject,source_file.id,source_file.ordinal);
+    IF native_id IS NULL OR EXISTS(SELECT FROM webos_teams.working_copy WHERE (worker,item)=(signed_subject,source_file.id)) THEN
+        RAISE EXCEPTION 'Choose the manager-owned original expense book' USING ERRCODE='22023';
+    END IF;
+    IF EXISTS(SELECT FROM webos_expense.accounting_origin WHERE (business,portable_id)=(team,native_id)
+         AND (owner_subject,item)<>(signed_subject,source_file.id)) THEN
+        RAISE EXCEPTION 'This expense book already has a posting origin' USING ERRCODE='WF409';
+    END IF;
+    source_project_id:=webos_teams.bind_project(team,src,source_revision,'expenses');
+    dest_project_id:=webos_accounting.bind_book(team,dst,destination_revision);
+    SELECT b.book INTO dest_book FROM webos_accounting.snapshot s JOIN webos_accounting.book b USING(snapshot)
+        WHERE (s.owner_subject,s.item,s.ordinal,b.local_id)=(signed_subject,dest_file.id,dest_file.ordinal,book_id)
+        AND coalesce(b.backup_header#>>'{settings,currency}','USD')=currency_code;
+    IF dest_book IS NULL OR EXISTS(SELECT FROM jsonb_each_text(accounts) m WHERE NOT EXISTS(
+        SELECT FROM webos_accounting.record a WHERE (a.book,a.collection,a.id)=(dest_book,'accounts',m.value)
+            AND coalesce((a.fields->>'active')::boolean,true) AND a.fields->>'type'=ANY(CASE m.key
+                WHEN 'payable' THEN ARRAY['ap'] WHEN 'expense' THEN ARRAY['expense','otherExpense','cogs']
+                WHEN 'bank' THEN ARRAY['bank','otherCurrentAsset'] END))) THEN
+        RAISE EXCEPTION 'Book currency or expense and payable accounts do not match' USING ERRCODE='22023';
+    END IF;
+    SELECT * INTO link FROM webos_accounting.route
+        WHERE (business,source_project,source_book,purpose)=(team,source_project_id,currency_code,'expense');
+    IF FOUND THEN
+        IF (link.destination,link.destination_book) IS DISTINCT FROM (dest_project_id,book_id)
+           OR accounts IS DISTINCT FROM (SELECT jsonb_object_agg(source_account,target_account)
+                                         FROM webos_accounting.account_mapping WHERE route=link.route) THEN
+            RAISE EXCEPTION 'The existing expense route differs' USING ERRCODE='WF409';
+        END IF;
+        RETURN link.route;
+    END IF;
+    INSERT INTO webos_expense.accounting_origin VALUES(team,native_id,signed_subject,source_file.id) ON CONFLICT DO NOTHING;
+    INSERT INTO webos_accounting.route(business,source_project,source_book,destination,destination_book,starting_ordinal,purpose)
+      VALUES(team,source_project_id,currency_code,dest_project_id,book_id,source_file.ordinal,'expense') RETURNING * INTO link;
+    INSERT INTO webos_accounting.account_mapping SELECT link.route,m.key,m.value FROM jsonb_each_text(accounts) m;
+    INSERT INTO webos_accounting.source_decision
+    SELECT DISTINCT ON(e.source_key) link.route,e.source_key,'opening:'||e.signature,NULL::uuid
+    FROM webos_files.revision r
+    CROSS JOIN LATERAL webos_expense.ledger_entries(webos_expense.read_native(r.subject,r.id,r.ordinal),link.source_book) e
+    WHERE (r.subject,r.id)=(signed_subject,source_file.id) AND r.codec='expenses/1-json-1' AND r.ordinal<=source_file.ordinal
+    ORDER BY e.source_key,r.ordinal DESC;
+    RETURN link.route;
+END;
+$$;
+
+CREATE FUNCTION webos_expense.ledger_status(team uuid,names text[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE signed_subject text:=webos_teams.document_actor('expenses','read'); f record; result jsonb;
+BEGIN
+    IF signed_subject IS DISTINCT FROM webos_teams.manager(team) THEN RAISE EXCEPTION 'Expenses manager required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO f FROM webos_files.file_info(names);
+    IF f.id IS NULL THEN RAISE EXCEPTION 'Open the original expense book' USING ERRCODE='WF404'; END IF;
+    SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.currency),'[]') INTO result FROM (
+      SELECT route.source_book AS currency,route.destination_book AS "destinationBook",
+        (SELECT coalesce(jsonb_agg(jsonb_build_object('event',e.event,'kind',e.kind,'day',e.day,
+            'revision',d.item::text||'.'||d.ordinal,'issue',w.reason,'corrects',c.prior_event) ORDER BY e.ordinal,e.day,e.source_key),'[]')
+         FROM webos_accounting.event e LEFT JOIN webos_accounting.delivery d USING(event)
+         LEFT JOIN webos_accounting.retry w USING(event) LEFT JOIN webos_expense.correction c USING(event)
+         WHERE e.route=route.route) AS receipts
+      FROM webos_accounting.route route JOIN webos_teams.project p ON (p.business,p.project)=(route.business,route.source_project)
+      WHERE route.purpose='expense' AND (p.business,p.owner_subject,p.item)=(team,signed_subject,f.id)
+    ) r;
+    RETURN result;
+END;
+$$;
+
+CREATE FUNCTION webos_expense.capture_ledger() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE link webos_accounting.route; source record; doc jsonb; prior_doc jsonb; mapping jsonb; decision webos_accounting.source_decision;
+    event_id uuid; previous_event uuid; accepted_approval uuid; accounts text[]; checked boolean:=false;
+BEGIN
+    IF NEW.codec IS DISTINCT FROM 'expenses/1-json-1' THEN RETURN NEW; END IF;
+    FOR link IN SELECT r.* FROM webos_teams.project p JOIN webos_accounting.route r
+        ON (r.business,r.source_project)=(p.business,p.project) WHERE r.purpose='expense'
+        AND (p.owner_subject,p.item,p.kind)=(NEW.subject,NEW.id,'expenses')
+    LOOP
+        IF doc IS NULL THEN
+            doc:=webos_expense.read_native(NEW.subject,NEW.id,NEW.ordinal);
+            prior_doc:=webos_expense.read_native(NEW.subject,NEW.id,NEW.ordinal-1);
+        END IF;
+        IF EXISTS(SELECT FROM webos_expense.reports(prior_doc) p WHERE p->>'status'='approved' AND NOT EXISTS(
+            SELECT FROM webos_expense.reports(doc) n WHERE n->>'id'=p->>'id' AND n->'revision'=p->'revision'
+                AND n->>'status' IN ('approved','reimbursed'))) THEN
+            RAISE EXCEPTION 'An approved expense must settle before making a correction' USING ERRCODE='WF409';
+        END IF;
+        SELECT jsonb_object_agg(source_account,target_account) INTO mapping FROM webos_accounting.account_mapping WHERE route=link.route;
+        FOR source IN SELECT e.* FROM webos_expense.ledger_entries(doc,link.source_book) e
+                ORDER BY e.report_id,e.report_revision,CASE e.phase WHEN 'approval' THEN 0 ELSE 1 END LOOP
+            SELECT * INTO decision FROM webos_accounting.source_decision s WHERE (s.route,s.source_key)=(link.route,source.source_key);
+            IF FOUND THEN
+                IF decision.signature NOT IN (source.signature,'opening:'||source.signature) THEN
+                    RAISE EXCEPTION 'The approved report requires a separate correction' USING ERRCODE='WF409';
+                END IF;
+                CONTINUE;
+            END IF;
+            IF NOT checked THEN
+                IF webos_teams.manager(link.business)<>NEW.subject OR NEW.actor<>NEW.subject THEN
+                    RAISE EXCEPTION 'Only the expenses manager may post a payable or reimbursement' USING ERRCODE='42501';
+                END IF;
+                checked:=true;
+            END IF;
+            IF source.day IS NULL OR abs(source.units::numeric)>9007199254740991 THEN
+                RAISE EXCEPTION 'A posted expense report requires a valid decision day and exact amount' USING ERRCODE='22023';
+            END IF;
+            event_id:=NULL;
+            IF source.units<>0 THEN
+                accounts:=CASE source.phase WHEN 'approval' THEN ARRAY[mapping->>'expense',mapping->>'payable']
+                    ELSE ARRAY[mapping->>'payable',mapping->>'bank'] END;
+                event_id:=webos_accounting.emit(link,source.source_key,NEW.ordinal,
+                    'expense-'||source.phase||CASE WHEN source.report_revision>1 THEN '-adjustment' ELSE '' END,
+                    source.day,link.source_book,
+                    concat_ws(' ',CASE source.phase WHEN 'approval' THEN 'Approved expense' ELSE 'Expense settlement' END,source.title),
+                    jsonb_build_array(jsonb_build_array(accounts[1],source.units,source.report_id),
+                                      jsonb_build_array(accounts[2],-source.units,source.report_id)),NULL,NULL);
+                IF source.phase='settlement' THEN
+                    SELECT s.canonical INTO accepted_approval FROM webos_accounting.source_decision s
+                      WHERE (s.route,s.source_key)=(link.route,'expense-approval:'||source.report_id||':'||source.report_revision);
+                    IF accepted_approval IS NOT NULL THEN
+                        INSERT INTO webos_accounting.prerequisite VALUES(event_id,accepted_approval);
+                    END IF;
+                END IF;
+                IF source.report_revision>1 THEN
+                    SELECT s.canonical INTO previous_event FROM webos_accounting.source_decision s
+                      WHERE s.route=link.route AND starts_with(s.source_key,'expense-'||source.phase||':'||source.report_id||':')
+                        AND s.canonical IS NOT NULL AND split_part(s.source_key,':',3)::int<source.report_revision
+                      ORDER BY split_part(s.source_key,':',3)::int DESC LIMIT 1;
+                    IF previous_event IS NOT NULL THEN
+                        INSERT INTO webos_expense.correction VALUES(event_id,previous_event);
+                        INSERT INTO webos_accounting.prerequisite VALUES(event_id,previous_event) ON CONFLICT DO NOTHING;
+                    END IF;
+                END IF;
+            END IF;
+            INSERT INTO webos_accounting.source_decision VALUES(link.route,source.source_key,source.signature,event_id);
+        END LOOP;
+    END LOOP;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER zz_expense_posting AFTER INSERT ON webos_files.revision
+    FOR EACH ROW EXECUTE FUNCTION webos_expense.capture_ledger();
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA webos_expense FROM PUBLIC;
+GRANT USAGE ON SCHEMA webos_expense TO :"files_role";
+GRANT EXECUTE ON FUNCTION webos_expense.route_ledger(uuid,text[],text,text[],text,text,text,jsonb),
+    webos_expense.ledger_status(uuid,text[]) TO :"files_role";
+COMMIT;

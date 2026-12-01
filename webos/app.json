@@ -4,5 +4,6 @@
   "entry": "index.mjs",
   "extension": ".expensebook",
   "schema": "expenses/1",
-  "scopedStorage": true
+  "scopedStorage": true,
+  "teamProjects": true
 }

@@ -4,6 +4,12 @@ This app imports src/expense and the repository MIT license from HeyPuter/everyt
 
 The .expensebook file contains the native versioned backup of expenses, reports, categories and statements, plus receipt metadata and checked binary content. The editor validates monthly records, report references, reimbursement revisions, location calendars, receipt ownership and sizes. Prior settlements retain their receipt bytes. Correcting an amount, currency, or date clears the current statement match so it can be reviewed again. The host's mountFramedJsonProject scopes the native store to each opened file, and projectAttachments handles the receipt bytes. webos/index.mjs delegates workspace identity, conflict checks and Files access to Desktop. Capture works by camera or file, with manual fields. Online OCR and external reimbursement are service candidates. Invoicing and Accounting overlap expense and reconciliation reporting.
 
+## PostgreSQL editions
+
+Each project key belongs to a Files item and owner. The latest and prior revisions use independently versioned field values and positions. Ordered arrays preserve stable row identity where the format supplies one. Each accepted statement match is a relationship between a statement row and an expense. The generated document reconstructs the reciprocal references from that relationship. Receipt bytes keep the original SHA-256 and are independently tracked across accepted revisions. Routine saves keep the validated facts and the accepted Files revision. My files generates the complete project when opened or exported.
+
+Signed-in edits use the existing project grants and revision checks. The owner can approve, reimburse, and start a correction. The native app can run its manual workflows without an Accounting connection. A connected book uses the existing Accounting posting queue and accepted-revision receipts. It can retry a blocked delivery. A copy cannot claim a second posting origin in the same business.
+
 ## Physical phone replay
 
 1. Open Office → Expenses, create a report, tap Capture receipt and choose a small test image. Enter the merchant and amount, select the report and save.
