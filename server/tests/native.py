@@ -145,6 +145,13 @@ def replay(database, starter, final, accounting=None):
             a=save(path,approved,s)
             check('Approval creates a payable event before any reimbursement',
                   [event['kind'] for event in journals()]==['expense-approval'])
+            isolated='Unconnected approved report.expensebook'
+            accepted_approval=save(isolated,approved)
+            reject('An unconnected approved book cannot return to draft','WF409',lambda:save(isolated,draft,accepted_approval))
+            changed_approval=deepcopy(approved)
+            changed_approval['backup']['reports'][0]['approvedAt']+=1
+            reject('An unconnected accepted approval preserves its decision stamp','WF409',
+                   lambda:save(isolated,changed_approval,accepted_approval))
             r=save(path,reimbursed,a)
             check('Initial USD 100 reimbursement regenerates',opened(path,r)==reimbursed)
             prior=save(path,corrected,r)

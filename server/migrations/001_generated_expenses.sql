@@ -230,6 +230,11 @@ BEGIN
         ELSIF new_number<>old_number THEN
             RAISE EXCEPTION 'Only a settled report can start another revision' USING ERRCODE='WF409';
         END IF;
+        IF old_status='approved' AND (new_status NOT IN ('approved','reimbursed') OR
+            new_report->'approvedAt' IS DISTINCT FROM old_report->'approvedAt' OR
+            new_report->'submittedAt' IS DISTINCT FROM old_report->'submittedAt') THEN
+            RAISE EXCEPTION 'An approved report can only remain approved or settle' USING ERRCODE='WF409';
+        END IF;
         IF old_status IN ('submitted','approved') AND new_status<>'draft' AND EXISTS(
           WITH old_members AS (SELECT e.body->>'id' AS id,webos_expense.same_expense(e.body) AS body
                FROM webos_expense.live_expenses(prior) e WHERE e.body->>'reportId'=old_report->>'id'),
