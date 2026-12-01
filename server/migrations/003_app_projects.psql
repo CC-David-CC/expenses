@@ -1,0 +1,165 @@
+BEGIN;
+
+CREATE FUNCTION webos_expense.list_projects(after_id uuid)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_files.list_app_projects('expenses/1-json-1',after_id);
+$$;
+
+CREATE FUNCTION webos_expense.open_project(project_id uuid,expected text)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint,body bytea)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_files.open_app_project('expenses/1-json-1',project_id,expected);
+$$;
+
+CREATE FUNCTION webos_expense.save_project(project_id uuid,project_title text,expected text,body bytea)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE saved record;
+BEGIN
+    SELECT * INTO STRICT saved FROM webos_files.save_app_project('expenses/1-json-1',project_id,project_title,expected,body);
+    IF saved.size>134217728 THEN
+        RAISE EXCEPTION 'The accepted project exceeds 128 MiB' USING ERRCODE='22023';
+    END IF;
+    RETURN QUERY SELECT saved.id,saved.title,saved.revision,saved.digest,saved.size;
+END;
+$$;
+
+CREATE FUNCTION webos_expense.route_item(who text,selected text,names text[],item_id uuid)
+RETURNS TABLE(id uuid,ordinal bigint) LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+    IF num_nonnulls(names,item_id)<>1 THEN
+        RAISE EXCEPTION 'Choose one saved project' USING ERRCODE='22023';
+    END IF;
+    IF item_id IS NULL THEN
+        RETURN QUERY SELECT f.id,f.ordinal FROM webos_files.file_info(names) f;
+    ELSE
+        PERFORM webos_files.require_app_project(selected,'read');
+        RETURN QUERY SELECT p.id,p.ordinal FROM webos_files.current_app_project p
+        WHERE (p.subject,p.id,p.codec)=(who,item_id,selected);
+        IF NOT FOUND THEN RAISE EXCEPTION 'Project unavailable' USING ERRCODE='WF404'; END IF;
+    END IF;
+END;
+$$;
+
+CREATE FUNCTION webos_expense.route_project_ledger(team uuid,src text[],source_item uuid,source_revision text,
+    dst text[],destination_item uuid,destination_revision text,book_id text,currency_code text,accounts jsonb)
+RETURNS uuid LANGUAGE plpgsql SET search_path=pg_catalog SET jit=off AS $$
+DECLARE signed_subject text:=webos_teams.document_actor('expenses','replace'); source_file record; dest_file record;
+    source_project_id uuid; dest_project_id uuid; native_id text; dest_book bigint; link webos_accounting.route;
+BEGIN
+    IF signed_subject IS DISTINCT FROM webos_teams.manager(team) THEN RAISE EXCEPTION 'Expenses manager required' USING ERRCODE='42501'; END IF;
+    IF coalesce(currency_code,'') !~ '^[A-Z]{3}$' OR jsonb_typeof(accounts) IS DISTINCT FROM 'object'
+        OR (SELECT array_agg(key ORDER BY key COLLATE "C") FROM jsonb_each(accounts)) IS DISTINCT FROM ARRAY['bank','expense','payable']
+        OR (SELECT count(DISTINCT value) FROM jsonb_each_text(accounts))<>3 OR
+        EXISTS(SELECT FROM jsonb_each(accounts) WHERE jsonb_typeof(value)<>'string') THEN
+        RAISE EXCEPTION 'Choose distinct expense, payable and settlement accounts' USING ERRCODE='22023';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO source_file FROM webos_expense.route_item(signed_subject,'expenses/1-json-1',src,source_item);
+    SELECT * INTO dest_file FROM webos_expense.route_item(signed_subject,'accounting/1-json-1',dst,destination_item);
+    IF source_file.id IS NULL OR dest_file.id IS NULL
+        OR source_file.id::text||'.'||source_file.ordinal IS DISTINCT FROM source_revision
+        OR dest_file.id::text||'.'||dest_file.ordinal IS DISTINCT FROM destination_revision THEN
+        RAISE EXCEPTION 'Reopen both saved projects before connecting Accounting' USING ERRCODE='WF409';
+    END IF;
+    native_id:=webos_teams.native_key('expenses',signed_subject,source_file.id,source_file.ordinal);
+    IF native_id IS NULL OR EXISTS(SELECT FROM webos_teams.working_copy WHERE (worker,item)=(signed_subject,source_file.id)) THEN
+        RAISE EXCEPTION 'Choose the manager-owned original expense book' USING ERRCODE='22023';
+    END IF;
+    IF EXISTS(SELECT FROM webos_expense.accounting_origin WHERE (business,portable_id)=(team,native_id)
+         AND (owner_subject,item)<>(signed_subject,source_file.id)) THEN
+        RAISE EXCEPTION 'This expense book already has a posting origin' USING ERRCODE='WF409';
+    END IF;
+    source_project_id:=CASE WHEN source_item IS NULL THEN webos_teams.bind_project(team,src,source_revision,'expenses')
+        ELSE webos_teams.bind_app_project(team,source_item,source_revision,'expenses/1-json-1') END;
+    dest_project_id:=CASE WHEN destination_item IS NULL THEN webos_accounting.bind_book(team,dst,destination_revision)
+        ELSE webos_accounting.bind_app_book(team,destination_item,destination_revision) END;
+    SELECT b.book INTO dest_book FROM webos_accounting.snapshot s JOIN webos_accounting.book b USING(snapshot)
+        WHERE (s.owner_subject,s.item,s.ordinal,b.local_id)=(signed_subject,dest_file.id,dest_file.ordinal,book_id)
+        AND coalesce(b.backup_header#>>'{settings,currency}','USD')=currency_code;
+    IF dest_book IS NULL OR EXISTS(SELECT FROM jsonb_each_text(accounts) m WHERE NOT EXISTS(
+        SELECT FROM webos_accounting.record a WHERE (a.book,a.collection,a.id)=(dest_book,'accounts',m.value)
+            AND coalesce((a.fields->>'active')::boolean,true) AND a.fields->>'type'=ANY(CASE m.key
+                WHEN 'payable' THEN ARRAY['ap'] WHEN 'expense' THEN ARRAY['expense','otherExpense','cogs']
+                WHEN 'bank' THEN ARRAY['bank','otherCurrentAsset'] END))) THEN
+        RAISE EXCEPTION 'Book currency or expense and payable accounts do not match' USING ERRCODE='22023';
+    END IF;
+    SELECT * INTO link FROM webos_accounting.route
+        WHERE (business,source_project,source_book,purpose)=(team,source_project_id,currency_code,'expense');
+    IF FOUND THEN
+        IF (link.destination,link.destination_book) IS DISTINCT FROM (dest_project_id,book_id)
+           OR accounts IS DISTINCT FROM (SELECT jsonb_object_agg(source_account,target_account)
+                                         FROM webos_accounting.account_mapping WHERE route=link.route) THEN
+            RAISE EXCEPTION 'The existing expense route differs' USING ERRCODE='WF409';
+        END IF;
+        RETURN link.route;
+    END IF;
+    INSERT INTO webos_expense.accounting_origin VALUES(team,native_id,signed_subject,source_file.id) ON CONFLICT DO NOTHING;
+    INSERT INTO webos_accounting.route(business,source_project,source_book,destination,destination_book,starting_ordinal,purpose)
+      VALUES(team,source_project_id,currency_code,dest_project_id,book_id,source_file.ordinal,'expense') RETURNING * INTO link;
+    INSERT INTO webos_accounting.account_mapping SELECT link.route,m.key,m.value FROM jsonb_each_text(accounts) m;
+    INSERT INTO webos_accounting.source_decision
+    SELECT DISTINCT ON(e.source_key) link.route,e.source_key,'opening:'||e.signature,NULL::uuid
+    FROM webos_files.revision r
+    CROSS JOIN LATERAL webos_expense.ledger_entries(webos_expense.read_native(r.subject,r.id,r.ordinal),link.source_book) e
+    WHERE (r.subject,r.id)=(signed_subject,source_file.id) AND r.codec='expenses/1-json-1' AND r.ordinal<=source_file.ordinal
+    ORDER BY e.source_key,r.ordinal DESC;
+    RETURN link.route;
+END;
+$$;
+
+CREATE FUNCTION webos_expense.project_ledger_status(team uuid,names text[],item_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE signed_subject text:=webos_teams.document_actor('expenses','read'); f record; result jsonb;
+BEGIN
+    IF signed_subject IS DISTINCT FROM webos_teams.manager(team) THEN RAISE EXCEPTION 'Expenses manager required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO f FROM webos_expense.route_item(signed_subject,'expenses/1-json-1',names,item_id);
+    IF f.id IS NULL THEN RAISE EXCEPTION 'Open the original expense book' USING ERRCODE='WF404'; END IF;
+    SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.currency),'[]') INTO result FROM (
+      SELECT route.source_book AS currency,route.destination_book AS "destinationBook",
+        (SELECT coalesce(jsonb_agg(jsonb_build_object('event',e.event,'kind',e.kind,'day',e.day,
+            'revision',d.item::text||'.'||d.ordinal,'issue',w.reason,'corrects',c.prior_event) ORDER BY e.ordinal,e.day,e.source_key),'[]')
+         FROM webos_accounting.event e LEFT JOIN webos_accounting.delivery d USING(event)
+         LEFT JOIN webos_accounting.retry w USING(event) LEFT JOIN webos_expense.correction c USING(event)
+         WHERE e.route=route.route) AS receipts
+      FROM webos_accounting.route route JOIN webos_teams.project p ON (p.business,p.project)=(route.business,route.source_project)
+      WHERE route.purpose='expense' AND (p.business,p.owner_subject,p.item)=(team,signed_subject,f.id)
+    ) r;
+    RETURN result;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION webos_expense.route_ledger(team uuid,src text[],source_revision text,
+    dst text[],destination_revision text,book_id text,currency_code text,accounts jsonb) RETURNS uuid
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_expense.route_project_ledger(team,src,NULL,source_revision,dst,NULL,destination_revision,book_id,currency_code,accounts);
+$$;
+
+CREATE FUNCTION webos_expense.route_catalog_ledger(team uuid,src text[],source_item uuid,source_revision text,
+    dst text[],destination_item uuid,destination_revision text,book_id text,currency_code text,accounts jsonb) RETURNS uuid
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_expense.route_project_ledger(team,src,source_item,source_revision,dst,destination_item,
+        destination_revision,book_id,currency_code,accounts);
+$$;
+
+CREATE OR REPLACE FUNCTION webos_expense.ledger_status(team uuid,names text[]) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_expense.project_ledger_status(team,names,NULL);
+$$;
+
+CREATE FUNCTION webos_expense.catalog_ledger_status(team uuid,item_id uuid) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_expense.project_ledger_status(team,NULL,item_id);
+$$;
+
+REVOKE ALL ON FUNCTION webos_expense.route_item(text,text,text[],uuid),
+    webos_expense.route_project_ledger(uuid,text[],uuid,text,text[],uuid,text,text,text,jsonb),
+    webos_expense.project_ledger_status(uuid,text[],uuid),
+    webos_expense.route_catalog_ledger(uuid,text[],uuid,text,text[],uuid,text,text,text,jsonb),
+    webos_expense.catalog_ledger_status(uuid,uuid),webos_expense.list_projects(uuid),
+    webos_expense.open_project(uuid,text),webos_expense.save_project(uuid,text,text,bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_expense.route_catalog_ledger(uuid,text[],uuid,text,text[],uuid,text,text,text,jsonb),
+    webos_expense.catalog_ledger_status(uuid,uuid),webos_expense.list_projects(uuid),
+    webos_expense.open_project(uuid,text),webos_expense.save_project(uuid,text,text,bytea) TO :"files_role";
+COMMIT;
