@@ -1,4 +1,4 @@
-import { el, clear, field } from '../ui/dom.js';
+import { append, el, clear, field } from '../ui/dom.js';
 import { icon } from '../ui/icons.js';
 import { store } from '../lib/store.js';
 import { formatTotals, formatMoney, totalsByCurrency } from '../lib/money.js';
@@ -196,7 +196,7 @@ function reportDetail({ navigate, id }) {
         el('span.tl-date', {}, i <= step && at ? localDate(report, at) : ''));
     }));
 
-    root.append(
+    append(root, [
       el('a.back-link', { href: '#/reports', html: icon('chevL', 16, 2.2) }, 'Reports'),
       el('div.page-head', {},
         el('div', {},
@@ -225,7 +225,7 @@ function reportDetail({ navigate, id }) {
                 onclick: (ev) => { ev.stopPropagation(); store.setReport([e.id], null).then(() => toast('Removed from report')).catch(() => toast('Couldn’t remove', { icon: 'wifiOff' })); } })),
           }), {timeZone: report.timeZone})
           : emptyState({ icon: 'receipt', title: 'No expenses in this report', text: editable ? 'Add expenses you have already captured, or capture new ones and pick this report when saving.' : '', action: editable ? { label: 'Add expenses', icon: 'plus', onClick: () => openAddExpenses(report, all) } : null }))
-    );
+    ]);
   }
 
   function fact(ic, value, label) {
