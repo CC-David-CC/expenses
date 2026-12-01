@@ -97,6 +97,7 @@ function installLedger(view,host,context,signal) {
     }
     function update() {
       const unavailable=busy||!binding||!business.value;
+      business.disabled=busy||!binding;
       choose.disabled=unavailable;
       refreshButton.disabled=unavailable;
       books.disabled=unavailable||!target;
