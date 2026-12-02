@@ -10,6 +10,8 @@ Each project key belongs to a Files item and owner. The latest and prior revisio
 
 Signed-in edits use the existing project grants and revision checks. The owner can approve, reimburse, and start a correction. The native app can run its manual workflows without an Accounting connection. A connected book uses the existing Accounting posting queue and accepted-revision receipts. It can retry a blocked delivery. A copy cannot claim a second posting origin in the same business.
 
+At retirement, the accepted editions of approved and reimbursed reports, archived corrections and Accounting source events stay reconstructible at their original digests. Unissued drafts, unused posting routes and unreferenced receipts can be removed. An existing document grant can reopen an explicitly shared book as a read-only copy. The posting route itself confers no read permission. When the same account owns the Accounting destination, Accounting defers retirement while approved postings are still pending.
+
 ## Physical phone replay
 
 1. Open Office → Expenses, create a report, tap Capture receipt and choose a small test image. Enter the merchant and amount, select the report and save.

@@ -11,13 +11,29 @@ from uuid import uuid4
 import psycopg
 
 
-def replay(database, starter, final, accounting=None, *, catalog=False, ledger_catalog=False):
-    if not database.startswith('webos_qa_expenses'):
+def replay(database, starter, final, accounting=None, *, catalog=False, ledger_catalog=False,
+           retirement=False, migration=None):
+    if retirement:
+        expected_database, migrations = (('webos_qa_retired_accounting_package01',236) if migration else
+                                         ('webos_qa_retired_expenses_package01',237))
+        if database != expected_database:
+            raise ValueError('Use the isolated Expenses retirement restore')
+    elif not database.startswith('webos_qa_expenses'):
         raise ValueError('Use an isolated Expenses database')
     checks=[]
     with psycopg.connect(dbname=database) as db:
         sql=db.execute
         sql("SET LOCAL statement_timeout='65s'")
+        if retirement:
+            assert sql('SELECT count(*) FROM webos_release.migration').fetchone()==(migrations,)
+            if migration:
+                sql('SET LOCAL ROLE webos_live_migrator')
+                sql(migration)
+                sql('RESET ROLE')
+
+        def one(query,*args):
+            return sql(query,args).fetchone()[0]
+
         epochs=sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t '
                    'CROSS JOIN webos_files.admission_authority a').fetchone()
 
@@ -32,19 +48,20 @@ def replay(database, starter, final, accounting=None, *, catalog=False, ledger_c
                 (subject,'qaexpense'+uuid4().hex[:12],'unusable'))
             sql('INSERT INTO webos_identity.registered_session VALUES(%s,%s,%s,0,%s,%s,%s)',
                 (secrets.token_urlsafe(32),sid,subject,int(time.time())+1600,x,y))
-            sql('INSERT INTO webos_teams.enrolled VALUES(%s)',(subject,))
-            for app in previews:
-                sql('INSERT INTO webos_files.app_preview VALUES(%s,%s)',(app,subject))
+            if not retirement:
+                sql('INSERT INTO webos_teams.enrolled VALUES(%s)',(subject,))
+                for app in previews:
+                    sql('INSERT INTO webos_files.app_preview VALUES(%s,%s)',(app,subject))
             return subject,sid,x,y,*epochs
 
         @contextmanager
-        def session(identity):
+        def session(identity, ready=True):
             with db.transaction():
                 sql('SET LOCAL ROLE webos_live_files')
                 assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
                 for key,value in zip(('subject','session','key_x','key_y','tree_epoch','admission_epoch'),identity,strict=True):
                     sql('SELECT set_config(%s,%s,true)',('webos_files.'+key,value))
-                if sql('SELECT webos_files.open_home()').fetchone()==('pending',):
+                if ready and sql('SELECT webos_files.open_home()').fetchone()==('pending',):
                     sql("SELECT webos_files.finish_tree_home(ARRAY['Documents'])")
                 yield
                 sql('RESET ROLE')
@@ -223,10 +240,61 @@ def replay(database, starter, final, accounting=None, *, catalog=False, ledger_c
             reject('Files cannot read raw expense facts','42501',lambda:sql('SELECT * FROM webos_expense.field_fact'))
 
         with session(worker):
-            reject('Another preview account cannot open the owner’s edition','WF404' if catalog else 'WF409',lambda:opened(path,done))
+            reject('Another account cannot open the owner’s edition','WF404' if catalog else 'WF409',lambda:opened(path,done))
             reject('Worker cannot inspect the manager’s Accounting receipts','42501',journals)
-        with session(outsider):
-            reject('An ordinary account cannot write the protected project type','42501',lambda:save('Unenrolled.expensebook',starter))
+        if not retirement:
+            with session(outsider):
+                reject('An ordinary account cannot write the protected project type','42501',lambda:save('Unenrolled.expensebook',starter))
+        else:
+            def renewal(query,*args):
+                with db.transaction():
+                    sql('SET LOCAL ROLE webos_live_renewal')
+                    assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
+                    result=one(query,*args)
+                    sql('RESET ROLE')
+                    return result
+
+            def expire():
+                return renewal('SELECT webos_credit.process_due(%s,%s)',owner[0],deadline)
+
+            def sweep():
+                return renewal('SELECT webos_credit.purge_retired_files(%s)',owner[0])
+
+            with session(owner):
+                if catalog:
+                    shared=one("SELECT webos_teams.share_app_document('expenses',%s,%s,%s,%s,'edit')",
+                               team,accepted_approval[0],ref(accepted_approval),worker[0])
+                else:
+                    shared=one("SELECT webos_teams.share_document('expenses',%s,%s,%s,%s,'edit')",
+                               team,[isolated],ref(accepted_approval),worker[0])
+                dangling_name='Unused route.expensebook'
+                unused_body=deepcopy(draft)
+                unused_body['projectId']=str(uuid4())
+                unused=save(dangling_name,unused_body)
+                unused_route=connect(unused,opened_ledger,dangling_name)
+                private=deepcopy(corrected_final)
+                receipt_id='private'+uuid4().hex
+                private_receipt=f'expenses-data/receipts/{receipt_id}.pdf'
+                private_bytes=('Synthetic unissued receipt '+receipt_id).encode()
+                private['backup']['expenses']['2027-01'].append(dict(
+                    original,id=receipt_id,reportId=None,statementLineId=None,reconciled=False,
+                    receiptPath=private_receipt,receiptMime='application/pdf'))
+                private['files'][private_receipt]=base64.b64encode(private_bytes).decode()
+                private['receiptSizes'][private_receipt]=len(private_bytes)
+                unissued=save(path,private,done)
+                check('Unissued attached expense saves without another posting',
+                      opened(path,unissued)==private and len(journals())==4)
+                reject('Files runtime cannot call Expense cleanup','42501',lambda:one(
+                    'SELECT webos_expense.purge_private_project(%s,%s)',owner[0],unused[0]))
+            reject('Renewal cannot clean an active owner','42501',sweep)
+            one('SELECT webos_credit.finish_signup(%s)',owner[0])
+            charge=str(uuid4())
+            one("SELECT webos_ledger.reserve_charge(%s,%s,9801,'Synthetic prior charge')",charge,owner[0])
+            one("SELECT webos_ledger.finish_charge(%s,%s,'posted')",charge,owner[0])
+            deadline=one('UPDATE webos_credit.account_lifetime SET paid_through='
+                         'floor(extract(epoch FROM clock_timestamp()))-60 WHERE subject=%s RETURNING paid_through',owner[0])
+            check('The four undelivered Expense postings defer retirement of the Accounting owner',
+                  expire()=='deferred' and not one('SELECT disabled FROM webos_identity.account WHERE subject=%s',owner[0]))
         sql("UPDATE webos_accounting.retry SET retry_after=clock_timestamp()-interval '1 second' "
             "WHERE event IN (SELECT event FROM webos_accounting.event WHERE route=%s)",(route,))
         with session(owner):
@@ -265,5 +333,63 @@ def replay(database, starter, final, accounting=None, *, catalog=False, ledger_c
             check('Exact archival receipt checksum for '+key.rsplit('/',1)[1],sql(
                 'SELECT c.bytes FROM webos_expense.receipt r JOIN webos_files.content c USING(digest) WHERE (r.subject,r.item,r.path)=(%s,%s,%s)',
                 (owner[0],done[0],key)).fetchone()==(original_bytes,))
+        if retirement:
+            check('Retirement succeeds after all four posts and skips on retry',expire()=='retiring' and expire()=='skipped')
+            check('Only an explicitly shared expense book is archived for the worker',sql(
+                "SELECT project,ordinal,digest FROM webos_teams.retired_project_entry WHERE subject=%s AND kind='expenses'",(owner[0],)
+            ).fetchall()==[(shared,accepted_approval[1],accepted_approval[2])])
+            swept=sweep()
+            assert swept['deferred']==0 and swept['removed']>=2,swept
+            checks.append('Cleanup has no unresolved project references')
+            kept=(a,r,prior,done)
+            check('Only approval, reimbursement and correction revisions survive in the private routed book',sql(
+                'SELECT ordinal FROM webos_files.revision WHERE (subject,id)=(%s,%s) ORDER BY ordinal',(owner[0],done[0])
+            ).fetchall()==[(row[1],) for row in kept])
+            for row in (*kept,accepted_approval,imported):
+                body=one('SELECT webos_files.revision_bytes(%s,%s,%s)',owner[0],*row[:2])
+                assert (sha256(body).hexdigest(),len(body))==row[2:4],row
+            checks.append('Every accepted Expense edition regenerates at its exact pre-retirement checksum')
+            check('The original USD 100 and corrected USD 70 still carry both exact receipt files',
+                  json.loads(one('SELECT webos_files.revision_bytes(%s,%s,%s)',owner[0],*done[:2]))['files']==final['files'])
+            check('The unissued receipt bytes and never-used accounting route and origin are removed',
+                  not one('SELECT EXISTS(SELECT FROM webos_files.content WHERE digest=%s)',sha256(private_bytes).hexdigest())
+                  and not one('SELECT EXISTS(SELECT FROM webos_accounting.route WHERE route=%s)',unused_route)
+                  and not one('SELECT EXISTS(SELECT FROM webos_expense.accounting_origin WHERE (owner_subject,item)=(%s,%s))',
+                              owner[0],unused[0]))
+            surviving=sql("""SELECT e.ordinal,d.item::text||'.'||d.ordinal FROM webos_accounting.event e
+                             JOIN webos_accounting.delivery d USING(event) WHERE e.route=%s ORDER BY e.ordinal,e.kind""",
+                          (route,)).fetchall()
+            check('All four posting receipts still resolve to their source and destination editions',
+                  [ordinal for ordinal,_ in surviving]==[a[1],r[1],done[1],done[1]]
+                  and {revision for _,revision in surviving}==set(accepted)
+                  and one('SELECT count(*) FROM webos_expense.correction c JOIN webos_accounting.event e USING(event) WHERE e.route=%s',route)==2)
+            with session(owner, ready=False):
+                reject('The retired owner cannot reopen the private Expense book','42501',lambda:opened(path,done))
+            with session(outsider):
+                check('An ordinary outsider sees no Expense archive',one(
+                    "SELECT count(*) FROM webos_teams.document_sources('expenses')")==0)
+                reject('An ordinary outsider cannot copy the shared archive','42501',lambda:one(
+                    "SELECT webos_teams.take_app_document('expenses',%s,%s,'Outside copy',%s)",team,shared,uuid4()))
+            with session(worker):
+                check('The worker’s prior edit grant now lists a read-only archived approval',sql(
+                    "SELECT project,permission,catalog FROM webos_teams.document_sources('expenses')"
+                ).fetchall()==[(shared,'read',catalog)])
+                copy_name='Shared approved expenses.expensebook'
+                if catalog:
+                    copied=one("SELECT webos_teams.take_app_document('expenses',%s,%s,%s,%s)",team,shared,copy_name,uuid4())
+                    shared_bytes=one('SELECT body FROM webos_expense.open_project(%s,NULL)',copied)
+                    write=lambda:one("SELECT webos_teams.submit_app_document('expenses',%s,%s,%s,%s,%s)",
+                                     team,shared,copied,f'{copied}.1',ref(accepted_approval))
+                else:
+                    copied=one("SELECT webos_teams.take_document('expenses',%s,%s,%s,%s)",team,shared,copy_name,uuid4())
+                    shared_bytes=one('SELECT webos_files.open_generated(%s,%s,1)',[copy_name],copied)
+                    write=lambda:one("SELECT webos_teams.submit_document('expenses',%s,%s,%s,%s,%s)",
+                                     team,shared,[copy_name],f'{copied}.1',ref(accepted_approval))
+                check('The worker can reopen the exact approved edition and receipt',
+                      sha256(shared_bytes).hexdigest()==accepted_approval[2] and json.loads(shared_bytes)==approved)
+                reject('The worker cannot submit to the archived Expense book','42501',write)
+            check('Repeated cleanup leaves all retained evidence intact',sweep()==dict(
+                removed=0,directories=0,content=0,preserved=swept['preserved'],deferred=0))
+            sql('SET CONSTRAINTS ALL IMMEDIATE')
         db.rollback()
     return {'count':len(checks),'checks':checks}
