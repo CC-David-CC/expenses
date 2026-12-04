@@ -14,7 +14,7 @@ At retirement, the accepted editions of approved and reimbursed reports, archive
 
 ## Physical phone replay
 
-1. Open Office → Expenses, create a report, tap Capture receipt and choose a small test image. Enter the merchant and amount, select the report and save.
+1. Open Management → Finance & Sales → Expenses, create a report, tap Capture receipt and choose a small test image. Enter the merchant and amount, select the report and save.
 2. Add Los Angeles and Tokyo reports with their respective time zones. Move the first expense into the Los Angeles draft. Add a JPY receipt to Tokyo. Compare local dates and filter Reports by location.
 3. Submit, approve and mark Los Angeles reimbursed. Download its CSV. Start a correction, change its amount and compare the currency difference. Check the first CSV and original receipt under Reimbursement history. Save as Review.expensebook and verify both revisions after a fresh sign-in.
 4. With another edit pending try Save as at an occupied path. Verify both files and the pending edit survive, then save the original.

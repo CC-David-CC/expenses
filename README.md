@@ -1,6 +1,6 @@
 # Expenses for WebOS
 
-Capture a receipt image, enter the merchant and amount, assign the expense to a report, and reopen the report and its receipt in **Office → Expenses**. The editor also supports manual statement reconciliation.
+Capture a receipt image, enter the merchant and amount, assign the expense to a report, and reopen the report and its receipt in **Management → Finance & Sales → Expenses**. The editor also supports manual statement reconciliation.
 
 Signed in, use **Save** and **Open** in Expenses. PostgreSQL keeps the accepted report, expense, and statement facts. **Download** generates an editable `.expensebook` with the original receipts. **Open from My files** opens an existing named book. Anon files last for the guest session. Receipt amounts are entered manually. The WebOS editor uses Rust/Wasm to validate expense records and resolve receipt references on Open and Save. The editor and report controls use JavaScript.
 
