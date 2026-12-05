@@ -1,5 +1,6 @@
 export const CURRENCIES = [
   { code: 'USD', name: 'US Dollar' },
+  { code: 'XCC', name: 'CodiCoin' },
   { code: 'EUR', name: 'Euro' },
   { code: 'GBP', name: 'British Pound' },
   { code: 'CAD', name: 'Canadian Dollar' },
