@@ -64,6 +64,8 @@ def project_request(store, principal, request):
         raise Denied('Invalid expense book encoding') from None
     with store.mutation(principal) as db:
         row = db.execute('SELECT * FROM webos_expense.save_project(%s,%s,%s,%s)',(project,title,expected,data)).fetchone()
+    if store.on_project_activity:
+        store.on_project_activity(principal)
     return receipt(row)
 
 
