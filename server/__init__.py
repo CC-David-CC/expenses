@@ -6,6 +6,7 @@ from uuid import UUID
 
 from webos_storage.policy import Denied, exact, parts
 from webos_storage.team_projects import TEAM_CATALOG_FIELDS, TEAM_FIELDS, dispatch_project
+from webos_storage.user_store import Conflict
 
 
 MAX_PROJECT_BYTES = 128 * 1024 * 1024
@@ -13,6 +14,12 @@ PROJECT_FIELDS = {
     'project-list': ('after',),
     'project-open': ('project', 'expectedRevision'),
     'project-save': ('project', 'title', 'expectedRevision', 'data'),
+}
+REIMBURSEMENT_FIELDS = {
+    'reimbursement-options': (),
+    'reimbursement-details': ('report',),
+    'reimbursement-quote': ('report', 'account', 'amount', 'terms'),
+    'reimbursement-pay': ('report', 'account', 'amount', 'terms', 'reference', 'fee', 'mandate'),
 }
 
 
@@ -69,7 +76,51 @@ def project_request(store, principal, request):
     return receipt(row)
 
 
-def dispatch(store, principal, request):
+def reimbursement_request(store, principal, request, transfers):
+    op = request['operation']
+    source = 'project' if 'project' in request else 'path'
+    fields = REIMBURSEMENT_FIELDS[op]
+    exact(request, ('resource', 'operation', 'business', source, 'revision', *fields))
+    if not transfers:
+        raise Denied('Organization wallet transfers are unavailable')
+    business = identifier(request['business'])
+    item = identifier(request['project']) if source == 'project' else None
+    path = None if item else list(parts(request['path']))
+    revision = request['revision']
+    if not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9-]{36}\.[1-9][0-9]{0,18}', revision):
+        raise Denied('Expected the approved expense book revision')
+    if item:
+        project_revision(item, revision)
+    command = {key: request[key] for key in ('operation', *fields)}
+    for key in ('report', 'account'):
+        if key in command and (not isinstance(command[key], str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', command[key])):
+            raise Denied('Choose a report and an account from the saved book')
+    if 'amount' in command:
+        amount, terms = command['amount'], command['terms']
+        if (not isinstance(amount, str) or not re.fullmatch(r'[1-9][0-9]{0,18}', amount)
+                or int(amount) > 9*10**18 or not isinstance(terms, str) or not 1 <= len(terms) <= 400 or terms != terms.strip()):
+            raise Denied('Enter the agreed whole CC principal and the settlement terms')
+    if op == 'reimbursement-pay':
+        identifier(command['reference'])
+        if command['mandate'] is not None:
+            identifier(command['mandate'])
+        fee = command['fee']
+        if not isinstance(fee, str) or not re.fullmatch(r'0|[1-9][0-9]{0,18}', fee) or int(fee) > 9*10**18:
+            raise Denied('Review the current Treasury fee')
+    try:
+        transaction = store.mutation if op == 'reimbursement-pay' else store.tree
+        with transaction(principal) as db:
+            return db.execute('SELECT webos_expense.cc_reimbursement_command(%s,%s,%s,%s,%s,%s)',
+                              (business, path, item, revision, json.dumps(command), transfers)).fetchone()[0]
+    except Exception as error:
+        if getattr(error, 'sqlstate', None) == 'WB409':
+            raise Conflict(error.diag.message_primary) from None
+        if getattr(error, 'sqlstate', None) == 'WB422':
+            raise Denied(error.diag.message_primary) from None
+        raise
+
+
+def dispatch(store, principal, request, *, transfers=False):
     app = 'expenses'
     operation = request.get('operation')
     if request.get('resource') != app or not isinstance(operation, str):
@@ -78,6 +129,8 @@ def dispatch(store, principal, request):
         return project_request(store, principal, request)
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:
         return dispatch_project(store, principal, request, app=app, catalog_projects=True)
+    if operation in REIMBURSEMENT_FIELDS:
+        return reimbursement_request(store, principal, request, transfers)
     catalog = 'project' in request
     catalog_destination = 'destinationProject' in request
     source_key = 'project' if catalog else 'path'

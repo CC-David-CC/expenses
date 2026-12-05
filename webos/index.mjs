@@ -38,6 +38,168 @@ function label(text,control) {
   return node;
 }
 
+async function reimburse({files,path,project,acceptedRevision,dirty}, {receive,...payment}) {
+  if (dirty) throw Error('Save the expense book before reimbursing.');
+  const result=await files.request('reimbursement-pay',{resource:manifest.id,...bookSelector({path,project}),
+    revision:acceptedRevision,...payment});
+  receive(result.payment);
+  return result.acceptedRevision;
+}
+
+function installReimbursements(view,context,signal) {
+  const launch=button('Reimburse in CC',open);
+  view.element.querySelector('.binary-studio-tools').append(launch);
+  const coins=value=>BigInt(value).toLocaleString()+' CC';
+  const carryingValue=({currency,faceMinor})=>new Intl.NumberFormat(undefined,{style:'currency',currency}).format(Number(faceMinor)/100);
+
+  function open() {
+    if (view.element.querySelector('.expense-reimbursement')) return;
+    const book=view.inspect();
+    const dialog=element('dialog'), form=element('form'), fields=element('div'), status=element('p'), details=element('p'), lines=element('dl');
+    const business=element('select'), report=element('select'), account=element('select');
+    const amount=element('input'), terms=element('textarea');
+    let snapshot=null, reviewed=null, posted=null;
+    dialog.className='expense-reimbursement';
+    dialog.setAttribute('aria-label','Reimburse in CC');
+    dialog.style.cssText='box-sizing:border-box;width:min(30rem,calc(100vw - 2rem));max-height:85dvh;overflow:auto;overflow-wrap:anywhere';
+    form.style.cssText='display:grid;gap:.55rem';
+    lines.style.cssText='margin:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:.35rem .8rem';
+    business.setAttribute('aria-label','Household');
+    report.setAttribute('aria-label','Approved advance');
+    account.setAttribute('aria-label','CC asset account');
+    amount.maxLength=19;
+    amount.inputMode='numeric';
+    terms.maxLength=400;
+    terms.rows=2;
+    status.setAttribute('role','status');
+    const review=button('Review reimbursement',()=>void run(async()=>{
+      clearReview();
+      const payment={report:report.value,account:account.value,amount:amount.value.trim(),terms:terms.value.trim()};
+      if (!/^[1-9][0-9]{0,18}$/.test(payment.amount)||!payment.terms) throw Error('Enter the agreed whole CC principal and terms.');
+      const quote=await request('reimbursement-quote',payment);
+      reviewed={payment,quote,reference:crypto.randomUUID()};
+      showPayment(quote);
+      status.textContent=quote.reason||'Review the household debit before confirming.';
+    }));
+    const confirm=button('Confirm reimbursement',()=>void run(async()=>{
+      if (!reviewed||reviewed.quote.reason||posted) return;
+      assertSaved();
+      const {payment,quote,reference}=reviewed;
+      let accepted;
+      const success=await view.element.querySelector('iframe').runSavedProjectCommand({business:business.value,
+        ...payment,reference,fee:quote.fee,mandate:quote.mandate,receive:proof=>{accepted=proof;}});
+      if (!success) throw Error('Reopen the saved expense book.');
+      posted=accepted;
+      showPayment(accepted);
+      status.textContent='Reimbursement paid. Ledger reference '+accepted.reference;
+    }));
+    const edit=button('Edit reimbursement',()=>{clearReview();enabled();amount.focus();});
+    const close=button('Close',()=>dialog.close());
+    business.add(new Option('Choose a household',''));
+    function field(name,control) {
+      const wrapper=label(name,control);
+      wrapper.style.cssText='display:grid;gap:.2rem;margin-bottom:.65rem';
+      control.style.cssText='box-sizing:border-box;width:100%;min-width:0';
+      return wrapper;
+    }
+    fields.append(field('Household',business),field('Approved advance',report),details,field('CC asset account',account),
+      field('Agreed principal in CC',amount),field('Agreed settlement terms',terms));
+    form.append(fields,review,lines,confirm,edit,status);
+    dialog.append(element('h2','Reimburse in CC'),form,close);
+    dialog.onclose=()=>{
+      signal.removeEventListener('abort',end);
+      dialog.remove();
+      if (!signal.aborted) launch.focus();
+    };
+    const end=()=>dialog.close();
+    signal.addEventListener('abort',end,{once:true});
+    view.element.append(dialog);
+    dialog.showModal();
+    form.onsubmit=event=>event.preventDefault();
+
+    function request(operation,input={}) {
+      assertSaved();
+      return context.files.request(operation,{resource:manifest.id,...bookSelector(book),revision:book.acceptedRevision,
+        business:business.value,...input});
+    }
+    function assertSaved() {
+      const current=view.inspect();
+      if (!book.acceptedRevision||current.dirty||current.project!==book.project||current.path!==book.path||
+          current.acceptedRevision!==book.acceptedRevision) throw Error('Open the current saved expense book.');
+    }
+    function clearReview() {
+      reviewed=null;
+      status.textContent='';
+      lines.replaceChildren();
+    }
+    function showPayment(result) {
+      const quote=reviewed?.quote;
+      lines.replaceChildren(...[
+        ['Acting for',quote?.senderName??result.sender],['Signed by',result.signedByName],
+        ['Recipient',quote?.recipientName??result.recipient],['Approved payable',carryingValue(result)],
+        ['Recipient receives',coins(result.amount)],['WebOS Treasury fee',coins(result.fee)],['Household debit',coins(result.totalDebit)],
+        ['Agreed terms',reviewed?.payment.terms??result.terms],
+      ].flatMap(([name,value])=>{
+        const definition=element('dd',value);
+        definition.style.margin='0';
+        return [element('dt',name),definition];
+      }));
+    }
+    function enabled() {
+      const busy=form.inert||Boolean(posted);
+      for (const control of [business,report,account,amount,terms,review,confirm]) control.disabled=busy;
+      fields.hidden=Boolean(reviewed||posted);
+      review.hidden=fields.hidden;
+      confirm.hidden=!reviewed||Boolean(posted);
+      edit.hidden=confirm.hidden;
+      edit.disabled=busy;
+      report.disabled ||= !business.value||report.options.length<2;
+      account.disabled ||= !snapshot||account.options.length<2;
+      amount.disabled ||= account.disabled;
+      terms.disabled ||= account.disabled;
+      review.disabled ||= account.disabled||!account.value;
+      confirm.disabled ||= !reviewed||Boolean(reviewed.quote.reason);
+    }
+    async function run(action) {
+      if (form.inert||!dialog.open||signal.aborted||!context.valid()) return;
+      form.inert=true;
+      enabled();
+      try {await action();}
+      catch (error) {if (dialog.open&&!signal.aborted) status.textContent=error.message;}
+      finally {form.inert=false;enabled();}
+    }
+    business.onchange=()=>void run(async()=>{
+      clearReview();
+      snapshot=null;
+      report.replaceChildren(new Option('Choose an approved advance',''));
+      account.replaceChildren();
+      details.textContent='';
+      if (!business.value) return;
+      const {reports}=await request('reimbursement-options');
+      report.append(...reports.map(r=>new Option(r.title,r.id)));
+      if (!reports.length) status.textContent='No approved advances submitted by a member.';
+    });
+    report.onchange=()=>void run(async()=>{
+      clearReview();
+      snapshot=null;
+      details.textContent='';
+      account.replaceChildren(new Option('Choose an asset account',''));
+      if (!report.value) return;
+      snapshot=await request('reimbursement-details',{report:report.value});
+      details.textContent=snapshot.recipientName+' · '+carryingValue(snapshot);
+      account.append(...snapshot.accounts.map(a=>new Option(a.name,a.id)));
+      if (!snapshot.accounts.length) status.textContent='Add a current asset account for CC in the connected Accounting book.';
+    });
+    for (const field of [account,amount,terms]) field.oninput=()=>{clearReview();enabled();};
+    enabled();
+    void run(async()=>{
+      assertSaved();
+      const {businesses}=await context.files.request('team-list',{resource:manifest.id});
+      for (const team of businesses.filter(row=>row.role==='manager')) business.add(new Option(team.name,team.id));
+    });
+  }
+}
+
 function installLedger(view,host,context,signal) {
   const launch=button('Accounting posting',open);
   view.element.querySelector('.binary-studio-tools').append(launch);
@@ -197,7 +359,7 @@ function installLedger(view,host,context,signal) {
 export function mount(host) {
   const view=mountBinaryStudio(host, {
     name:manifest.name,extension:manifest.extension,openExtensions:[manifest.extension],
-    browserSession:true,scopedStorage:true,projectStore,
+    browserSession:true,scopedStorage:true,projectStore,savedProjectCommand:reimburse,
   });
   if (host.session().public.kind!=='registered') return view;
   const controller=new AbortController();
@@ -210,6 +372,7 @@ export function mount(host) {
     await installTeamProjects(view,context,controller.signal,manifest);
     if (controller.signal.aborted) return;
     installLedger(view,host,context,controller.signal);
+    installReimbursements(view,context,controller.signal);
   }).catch(error=>{
     if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Expenses team controls unavailable.',error.message);
   });

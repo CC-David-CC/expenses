@@ -1,0 +1,215 @@
+BEGIN;
+
+CREATE TABLE webos_expense.cc_reimbursement (
+    subject text, item uuid, report text, report_revision integer CHECK (report_revision>0),
+    business uuid NOT NULL REFERENCES webos_teams.business, approved_ordinal bigint NOT NULL,
+    settled_ordinal bigint NOT NULL CHECK (settled_ordinal=approved_ordinal+1),
+    operation bigint NOT NULL UNIQUE REFERENCES webos_ledger.operations,
+    journal uuid NOT NULL UNIQUE REFERENCES webos_accounting.event,
+    proof jsonb NOT NULL,
+    PRIMARY KEY(subject,item,report,report_revision),
+    FOREIGN KEY(subject,item,approved_ordinal) REFERENCES webos_files.revision(subject,id,ordinal),
+    FOREIGN KEY(subject,item,settled_ordinal) REFERENCES webos_files.revision(subject,id,ordinal) DEFERRABLE INITIALLY DEFERRED
+);
+ALTER TABLE webos_expense.cc_reimbursement ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON webos_expense.cc_reimbursement FROM PUBLIC;
+
+CREATE OR REPLACE VIEW webos_expense.receipt_editions AS
+WITH boundaries AS (
+    SELECT r.subject,r.id AS item,r.ordinal,webos_expense.financial_evidence(r.subject,r.id,r.ordinal) AS evidence,
+           lag(webos_expense.financial_evidence(r.subject,r.id,r.ordinal)) OVER (
+               PARTITION BY r.subject,r.id ORDER BY r.ordinal) AS previous
+    FROM webos_files.revision r WHERE r.codec='expenses/1-json-1'
+)
+SELECT subject,item,ordinal FROM boundaries WHERE evidence IS DISTINCT FROM previous
+UNION
+SELECT p.owner_subject,p.item,e.ordinal
+FROM webos_teams.project p
+JOIN webos_accounting.route r ON (r.business,r.source_project,r.purpose)=(p.business,p.project,'expense')
+JOIN webos_accounting.event e USING(route)
+WHERE p.kind='expenses'
+UNION SELECT subject,item,approved_ordinal FROM webos_expense.cc_reimbursement
+UNION SELECT subject,item,settled_ordinal FROM webos_expense.cc_reimbursement;
+
+-- CC has its own journal. The ordinary cash settlement remains the default
+-- for reports that have no signed CC reimbursement.
+ALTER FUNCTION webos_expense.ledger_entries(jsonb,text) RENAME TO ledger_entries_before_cc;
+CREATE FUNCTION webos_expense.ledger_entries(doc jsonb,code text)
+RETURNS TABLE(source_key text,report_id text,report_revision integer,phase text,day date,units bigint,title text,signature text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT e.* FROM webos_expense.ledger_entries_before_cc(doc,code) e
+    WHERE e.phase<>'settlement' OR NOT EXISTS(SELECT FROM webos_expense.reports(doc) r
+        WHERE r->>'id'=e.report_id AND r#>'{settlement,ccReimbursement}' IS NOT NULL)
+$$;
+
+CREATE FUNCTION webos_expense.reimbursement_submitter(who text,file_id uuid,id text,edition bigint,submitted jsonb) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT v.actor FROM webos_expense.field_fact f
+    JOIN webos_files.revision v ON (v.subject,v.id,v.ordinal)=(f.subject,f.item,f.since)
+    JOIN webos_exchange.file_revision x ON (x.owner_subject,x.item,x.ordinal)=(v.subject,v.id,v.ordinal)
+    JOIN webos_teams.submission s ON s.accepted=x.revision AND s.accepted<>s.base
+    JOIN webos_expense.field_fact stamp ON (stamp.subject,stamp.item,stamp.path)=(f.subject,f.item,f.path[1:3]||ARRAY['k:submittedAt'])
+        AND stamp.since<=f.since AND (stamp.until IS NULL OR f.since<stamp.until) AND stamp.value=submitted
+    WHERE (f.subject,f.item,f.path,f.value)=(who,file_id,ARRAY['k:backup','k:reports','i:'||reimbursement_submitter.id,'k:status'],'"submitted"'::jsonb)
+      AND f.since<=edition AND v.actor<>who
+    ORDER BY f.since DESC LIMIT 1
+$$;
+
+-- Accept copied evidence for the same native book, and require exact proof
+-- on its original report. A project save alone cannot invent a payment.
+CREATE FUNCTION webos_expense.protect_cc_reimbursement() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE doc jsonb; entry record;
+BEGIN
+    IF NEW.codec IS DISTINCT FROM 'expenses/1-json-1' THEN RETURN NEW; END IF;
+    IF NOT EXISTS(SELECT FROM webos_expense.field_fact f WHERE (f.subject,f.item)=(NEW.subject,NEW.id)
+        AND f.until IS NULL AND f.path[1:2]=ARRAY['k:backup','k:reports']
+        AND f.path[cardinality(f.path)]='k:ccReimbursement') THEN RETURN NEW; END IF;
+    doc:=webos_expense.read_native(NEW.subject,NEW.id,NEW.ordinal);
+    FOR entry IN SELECT a.report,a.revision FROM webos_expense.archived(doc) a WHERE a.revision ? 'ccReimbursement' LOOP
+        IF NOT EXISTS(SELECT FROM webos_expense.cc_reimbursement r
+            WHERE (r.report,r.report_revision,r.proof)=(entry.report,(entry.revision->>'revision')::integer,entry.revision->'ccReimbursement')
+              AND ((r.subject,r.item)=(NEW.subject,NEW.id) OR r.proof->>'book'=doc->>'projectId')) THEN
+            RAISE EXCEPTION 'Expenses requires an accepted Ledger reimbursement' USING ERRCODE='WF409';
+        END IF;
+    END LOOP;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER zzz_expense_cc_reimbursement AFTER INSERT ON webos_files.revision
+FOR EACH ROW EXECUTE FUNCTION webos_expense.protect_cc_reimbursement();
+
+CREATE FUNCTION webos_expense.cc_reimbursement_command(team uuid,names text[],project_id uuid,expected text,
+    command jsonb,transfers boolean) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_teams.document_actor('expenses','replace'); op text:=command->>'operation';
+    chosen text:=command->>'report'; current_file record; doc jsonb; report jsonb; target text; position integer;
+    report_edition integer; amounts record; settled_amounts record; approvals integer; route webos_accounting.route;
+    chart bigint; account text:=command->>'account'; payable text; accounts jsonb; closed_on text;
+    receipt jsonb; proof jsonb; settlement jsonb; prior webos_expense.cc_reimbursement;
+    posted bigint; approval_event uuid; journal_id uuid; moment bigint; day date;
+    committed text; payload bytea; saved_file record; reference uuid:=(command->>'reference')::uuid;
+    terms text:=command->>'terms'; wallet_payment jsonb; session_id uuid:=current_setting('webos_files.session')::uuid;
+BEGIN
+    IF who IS DISTINCT FROM webos_teams.manager(team) THEN
+        RAISE EXCEPTION 'An Expenses manager must review this reimbursement' USING ERRCODE='42501';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO current_file FROM webos_expense.route_item(who,'expenses/1-json-1',names,project_id);
+    IF current_file.id IS NULL OR NOT EXISTS(SELECT FROM webos_expense.accounting_origin o
+        WHERE (o.business,o.owner_subject,o.item)=(team,who,current_file.id)) THEN
+        RAISE EXCEPTION 'Connect the household Accounting book first' USING ERRCODE='WF409';
+    END IF;
+    IF op='reimbursement-pay' THEN
+        SELECT * INTO prior FROM webos_expense.cc_reimbursement r WHERE (r.subject,r.item,r.report,r.business)=(who,current_file.id,chosen,team)
+          AND expected IN (r.item::text||'.'||r.approved_ordinal,r.item::text||'.'||r.settled_ordinal);
+        IF FOUND THEN
+            IF (prior.proof->>'amount',prior.proof->>'fee',prior.proof->>'terms',prior.proof->>'account')
+                IS DISTINCT FROM (command->>'amount',command->>'fee',terms,account) THEN
+                RAISE EXCEPTION 'This report already has a different accepted reimbursement' USING ERRCODE='WF409';
+            END IF;
+            RETURN jsonb_build_object('acceptedRevision',prior.item::text||'.'||prior.settled_ordinal,'payment',prior.proof);
+        END IF;
+    END IF;
+    IF expected IS DISTINCT FROM current_file.id::text||'.'||current_file.ordinal THEN
+        RAISE EXCEPTION 'Open the current accepted expense book' USING ERRCODE='WF409';
+    END IF;
+    doc:=webos_expense.read_native(who,current_file.id,current_file.ordinal);
+    IF op='reimbursement-options' THEN
+        RETURN jsonb_build_object('reports',coalesce((SELECT jsonb_agg(jsonb_build_object('id',r->>'id','title',r->>'title'))
+            FROM webos_expense.reports(doc) r WHERE r->>'status'='approved' AND r->>'event' IS NULL AND
+                webos_expense.reimbursement_submitter(who,current_file.id,r->>'id',current_file.ordinal,r->'submittedAt') IS NOT NULL),'[]'));
+    END IF;
+    SELECT a.v,a.n-1 INTO report,position FROM jsonb_array_elements(doc#>'{backup,reports}') WITH ORDINALITY a(v,n) WHERE a.v->>'id'=chosen;
+    IF report->>'status' IS DISTINCT FROM 'approved' OR report->>'event' IS NOT NULL THEN
+        RAISE EXCEPTION 'Choose an approved advance' USING ERRCODE='WF409';
+    END IF;
+    report_edition:=coalesce((report->>'revision')::integer,1);
+    target:=webos_expense.reimbursement_submitter(who,current_file.id,chosen,current_file.ordinal,report->'submittedAt');
+    IF target IS NULL OR EXISTS(SELECT FROM webos_expense.live_expenses(doc) e WHERE e.body->>'reportId'=chosen
+        AND nullif(e.body->>'receiptPath','') IS NULL) THEN
+        RAISE EXCEPTION 'A member must submit this advance with its original receipts' USING ERRCODE='WF409';
+    END IF;
+    SELECT count(*) INTO approvals FROM (SELECT DISTINCT e.body->>'currency' FROM webos_expense.live_expenses(doc) e
+        WHERE e.body->>'reportId'=chosen UNION SELECT e->>'currency'
+        FROM jsonb_array_elements(report->'revisions'->(report_edition-2)->'expenses') e WHERE report_edition>1) c;
+    SELECT e.* INTO amounts FROM webos_expense.live_expenses(doc) x
+      CROSS JOIN LATERAL webos_expense.ledger_entries(doc,x.body->>'currency') e
+      WHERE x.body->>'reportId'=chosen AND e.report_id=chosen AND e.phase='approval' LIMIT 1;
+    IF approvals<>1 OR amounts.units IS NULL OR amounts.units<=0 THEN
+        RAISE EXCEPTION 'Choose a positive advance in one book currency' USING ERRCODE='WF409';
+    END IF;
+    SELECT r.* INTO route FROM webos_accounting.route r JOIN webos_teams.project p ON (p.business,p.project)=(r.business,r.source_project)
+      JOIN webos_accounting.source_decision s ON (s.route,s.source_key)=(r.route,amounts.source_key)
+      WHERE (r.business,r.purpose,p.owner_subject,p.item)=(team,'expense',who,current_file.id) AND s.signature=amounts.signature;
+    SELECT s.canonical INTO approval_event FROM webos_accounting.source_decision s JOIN webos_accounting.delivery d ON d.event=s.canonical
+      WHERE (s.route,s.source_key)=(route.route,amounts.source_key);
+    IF approval_event IS NULL THEN RAISE EXCEPTION 'Wait for the approved payable to post in Accounting' USING ERRCODE='WF409'; END IF;
+    SELECT b.book,b.backup_header#>>'{settings,closeDate}' INTO chart,closed_on FROM webos_teams.project p
+      CROSS JOIN LATERAL (SELECT s.snapshot FROM webos_accounting.snapshot s WHERE (s.owner_subject,s.item)=(p.owner_subject,p.item)
+          ORDER BY s.ordinal DESC LIMIT 1) s
+      JOIN webos_accounting.book b ON (b.snapshot,b.local_id)=(s.snapshot,route.destination_book)
+      WHERE (p.business,p.project)=(team,route.destination) AND coalesce(b.backup_header#>>'{settings,currency}','USD')=route.source_book;
+    SELECT m.target_account INTO payable FROM webos_accounting.account_mapping m WHERE (m.route,m.source_account)=(route.route,'payable');
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.id,'name',a.fields->>'name') ORDER BY a.fields->>'name'),'[]') INTO accounts
+      FROM webos_accounting.record a WHERE (a.book,a.collection)=(chart,'accounts') AND a.fields->>'type'='otherCurrentAsset'
+        AND coalesce(a.fields->>'active','true')='true';
+    IF op='reimbursement-details' THEN
+        RETURN jsonb_build_object('recipient',target,'recipientName',webos_business.wallet_name(target),
+            'currency',route.source_book,'faceMinor',amounts.units::text,'accounts',accounts);
+    END IF;
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(accounts) a WHERE a->>'id'=account) OR NOT EXISTS(
+        SELECT FROM webos_accounting.record a WHERE (a.book,a.collection,a.id)=(chart,'accounts',payable)
+          AND a.fields->>'type'='ap' AND coalesce(a.fields->>'active','true')='true') THEN
+        RAISE EXCEPTION 'Choose an active CC asset account and payable' USING ERRCODE='WF409';
+    END IF;
+    moment:=floor(extract(epoch FROM clock_timestamp())*1000)::bigint;
+    day:=(to_timestamp(moment::double precision/1000) AT TIME ZONE coalesce(report->>'timeZone','UTC'))::date;
+    IF coalesce(closed_on,'')>=day::text THEN RAISE EXCEPTION 'The Accounting period is closed' USING ERRCODE='WF409'; END IF;
+    wallet_payment:=jsonb_build_object('resource','ledger','operation',CASE op WHEN 'reimbursement-pay' THEN 'party-pay' ELSE 'party-quote' END,
+        'business',team,'target',target,'amount',command->>'amount','purpose',left('Reimburse '||(report->>'title'),160),
+        'reference',reference,'fee',command->>'fee','mandate',command->'mandate');
+    receipt:=webos_business.wallet_command(who,session_id,wallet_payment,transfers);
+    IF op='reimbursement-quote' THEN RETURN receipt||jsonb_build_object('currency',route.source_book,'faceMinor',amounts.units::text); END IF;
+    SELECT o.seq INTO STRICT posted FROM webos_ledger.operations o WHERE o.reference=receipt->>'reference' AND o.kind='transfer' AND o.status='posted';
+    proof:=receipt||jsonb_build_object('project',current_file.id,'book',doc->>'projectId','terms',terms,'account',account,
+        'currency',route.source_book,'faceMinor',amounts.units::text,'recipientName',webos_business.wallet_name(target),
+        'senderName',webos_business.wallet_name(receipt->>'sender'));
+    settlement:=jsonb_build_object('revision',report_edition,'title',report->'title','notes',report->'notes',
+        'location',report->'location','timeZone',report->'timeZone','reimbursedAt',moment,'categories',doc#>'{backup,categories}',
+        'expenses',(SELECT jsonb_agg(e.body ORDER BY e.month,e.body->>'id') FROM webos_expense.live_expenses(doc) e
+            WHERE e.body->>'reportId'=chosen),'ccReimbursement',proof);
+    report:=report||jsonb_build_object('status','reimbursed','reimbursedAt',moment,'updatedAt',moment,'settlement',settlement);
+    doc:=jsonb_set(doc,ARRAY['backup','reports',position::text],report);
+    SELECT e.* INTO STRICT settled_amounts FROM webos_expense.ledger_entries_before_cc(doc,route.source_book) e
+        WHERE e.report_id=chosen AND e.phase='settlement';
+    journal_id:=webos_accounting.emit(route,settled_amounts.source_key,current_file.ordinal+1,'expense-cc-reimbursement',day,
+        route.source_book,concat('CC reimbursement ',report->>'title',' · ',receipt->>'amount',' CC principal · ',
+            receipt->>'fee',' CC Treasury fee · Ledger ',receipt->>'reference'),
+        jsonb_build_array(jsonb_build_array(payable,amounts.units,'Approved advance'),
+            jsonb_build_array(account,-amounts.units,concat(receipt->>'amount',' CC principal · ',receipt->>'fee',
+                ' CC Treasury fee on the same Ledger receipt'))),NULL,NULL);
+    INSERT INTO webos_accounting.prerequisite VALUES(journal_id,approval_event);
+    INSERT INTO webos_accounting.source_decision VALUES(route.route,settled_amounts.source_key,settled_amounts.signature,journal_id);
+    INSERT INTO webos_expense.cc_reimbursement VALUES(who,current_file.id,chosen,report_edition,team,current_file.ordinal,
+        current_file.ordinal+1,posted,journal_id,proof);
+    payload:=convert_to(doc::text,'UTF8');
+    IF project_id IS NOT NULL THEN
+        SELECT p.title INTO STRICT committed FROM webos_files.current_app_project p WHERE (p.subject,p.id)=(who,project_id);
+        SELECT s.revision INTO STRICT committed FROM webos_expense.save_project(project_id,committed,expected,payload) s;
+    ELSE
+        SELECT f.digest INTO STRICT committed FROM webos_files.file_info(names) f;
+        SELECT * INTO STRICT saved_file FROM webos_files.accept_file(names,committed,payload,encode(sha256(payload),'hex'),expected);
+        committed:=saved_file.id::text||'.'||saved_file.ordinal;
+    END IF;
+    IF committed IS DISTINCT FROM current_file.id::text||'.'||(current_file.ordinal+1) THEN
+        RAISE EXCEPTION 'Unexpected accepted reimbursement edition' USING ERRCODE='WF409';
+    END IF;
+    RETURN jsonb_build_object('acceptedRevision',committed,'payment',proof);
+END
+$$;
+
+REVOKE ALL ON FUNCTION webos_expense.ledger_entries(jsonb,text),webos_expense.reimbursement_submitter(text,uuid,text,bigint,jsonb),
+    webos_expense.protect_cc_reimbursement(),webos_expense.cc_reimbursement_command(uuid,text[],uuid,text,jsonb,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_expense.cc_reimbursement_command(uuid,text[],uuid,text,jsonb,boolean) TO :"files_role";
+COMMIT;

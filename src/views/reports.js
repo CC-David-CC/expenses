@@ -21,6 +21,15 @@ function downloadCSV({text, filename}) {
   downloadBlob(new Blob([text], {type: 'text/csv;charset=utf-8'}), filename);
 }
 
+function ccReimbursement(receipt) {
+  if (!receipt || !/^transfer:[a-f0-9]{64}$/.test(receipt.reference)) return null;
+  return el('section.card', {'aria-label':'CC reimbursement'}, sectionHead('CC reimbursement'),
+    el('p', {}, `${receipt.recipientName ?? receipt.recipient} received ${receipt.amount} CC.`),
+    el('p', {}, `${receipt.senderName ?? receipt.sender} paid ${receipt.totalDebit} CC including a ${receipt.fee} CC Treasury fee.`),
+    el('p', {}, receipt.terms),
+    el('p.quiet-note', {style:{overflowWrap:'anywhere'}}, `Ledger reference ${receipt.reference}`));
+}
+
 function revisionHistory(report, expenses, previous) {
   const difference = settlementDifference(expenses, previous);
   const delta = [...difference].map(([code, value]) => `${code} ${formatMoney(value, code, {signed: true})}`).join(' · ');
@@ -30,6 +39,7 @@ function revisionHistory(report, expenses, previous) {
     ...[...report.revisions].reverse().map((revision) => el('details.quiet-note', {},
       el('summary', {}, `Revision ${revision.revision} · ${localDate(revision, revision.reimbursedAt)} · ${formatTotals(totalsByCurrency(revision.expenses), store.settings.baseCurrency)}`),
       el('p', {}, revision.reason),
+      ccReimbursement(revision.ccReimbursement),
       el('button.btn.btn-outline.btn-sm', {type: 'button', onclick: () => downloadCSV(reportCSV(report, expenses, store.categories, revision))},
         `Download revision ${revision.revision} CSV`),
       ...revision.expenses.filter(({receiptPath}) => !!receiptPath).map((expense) => el('p', {},
@@ -221,6 +231,7 @@ function reportDetail({ navigate, id }) {
           ? report.event ? 'Record the remaining payments before closing the event.' : 'This report is approved. Record reimbursement once it has been paid.'
           : 'This report is locked. Start a correction to change expenses.')),
       previous && revisionHistory(report, expenses, previous),
+      ccReimbursement(report.settlement?.ccReimbursement),
       report.event && eventBookings(report, expenses),
       el('div.card', {},
         sectionHead('Expenses', editable && el('button.btn.btn-outline.btn-sm', { type: 'button', html: icon('plus', 14, 2.2), onclick: () => openAddExpenses(report, all) }, 'Add expenses')),
