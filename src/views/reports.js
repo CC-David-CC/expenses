@@ -11,6 +11,7 @@ import { toast } from '../ui/toast.js';
 import { openExpenseForm } from '../ui/expenseform.js';
 import { openReceiptViewer } from '../ui/receipt.js';
 import { downloadBlob, reportCSV } from '../lib/export.js';
+import { eventBookings } from './event-bookings.js';
 
 const locationLabel = (report) => report.location ? `${report.location} · ${report.timeZone}` : 'Browser calendar';
 const localDate = (report, at) => formatDate(reportDay(report, new Date(at)));
@@ -75,7 +76,9 @@ function reportsList({ navigate }) {
   root.append(
     el('div.page-head', {},
       el('div', {}, el('h1.page-title', { id: 'rep-title' }, 'Reports'), el('p.page-sub', {}, 'Bundle expenses and track them to reimbursement')),
-      el('div.page-actions', {}, el('button.btn.btn-primary', { type: 'button', html: icon('plus', 16, 2.2), onclick: () => openReportForm({ onSaved: (r) => navigate(`#/reports/${r.id}`) }) }, 'New report'))),
+      el('div.page-actions', {},
+        el('button.btn.btn-outline', {type: 'button', onclick: () => openReportForm({event: true, onSaved: (r) => navigate(`#/reports/${r.id}`)})}, 'New event report'),
+        el('button.btn.btn-primary', { type: 'button', html: icon('plus', 16, 2.2), onclick: () => openReportForm({ onSaved: (r) => navigate(`#/reports/${r.id}`) }) }, 'New report'))),
     el('div.filter-bar', {}, seg, location),
     listWrap
   );
@@ -158,14 +161,15 @@ function reportDetail({ navigate, id }) {
     const primary = next && el('button.btn.btn-primary', {
       type: 'button', html: icon(next === 'submitted' ? 'send' : next === 'approved' ? 'badge' : 'banknote', 16, 2.2),
       onclick: async () => {
-        if (next === 'submitted' && !expenses.length) { toast('Add at least one expense before submitting', { icon: 'info' }); return; }
+        if (next === 'submitted' && !report.event && !expenses.length) { toast('Add at least one expense before submitting', { icon: 'info' }); return; }
         if (next === 'submitted' && missingReceipts) {
           const ok = await confirmDialog({ title: 'Submit without every receipt?', message: `${missingReceipts} expense${missingReceipts === 1 ? ' has' : 's have'} no receipt attached. You can still submit, but the expenses are locked until the report is withdrawn.`, confirmLabel: 'Submit anyway', danger: false });
           if (!ok) return;
         }
-        try { await store.transitionReport(id, next); toast(`Report ${STATUS_LABEL[next].toLowerCase()}`); } catch (err) { console.error(err); toast('Couldn’t update the report', { icon: 'wifiOff' }); }
+        try { await store.transitionReport(id, next); toast(`Report ${STATUS_LABEL[next].toLowerCase()}`); } catch (err) { toast(err.message); }
       },
-    }, previous && next === 'reimbursed' ? 'Record correction settled' : transitionLabel(report.status));
+    }, report.event && next === 'reimbursed' ? 'Close paid event'
+      : previous && next === 'reimbursed' ? 'Record correction settled' : transitionLabel(report.status));
 
     const more = el('div.page-actions', {},
       report.status === 'submitted' && el('button.btn.btn-ghost', { type: 'button', html: icon('undo', 16, 2.2), onclick: async () => {
@@ -215,6 +219,7 @@ function reportDetail({ navigate, id }) {
         report.status === 'submitted' ? 'Withdraw this report to edit its expenses.' : report.status === 'approved'
           ? 'This report is approved. Record reimbursement once it has been paid.' : 'This report is locked. Start a correction to change expenses.')),
       previous && revisionHistory(report, expenses, previous),
+      report.event && eventBookings(report, expenses),
       el('div.card', {},
         sectionHead('Expenses', editable && el('button.btn.btn-outline.btn-sm', { type: 'button', html: icon('plus', 14, 2.2), onclick: () => openAddExpenses(report, all) }, 'Add expenses')),
         expenses.length
@@ -262,11 +267,13 @@ function reportDetail({ navigate, id }) {
 
 /* ------------------------------------------------------------ create / edit */
 
-export function openReportForm({ report = null, onSaved = null } = {}) {
+export function openReportForm({ report = null, event = !!report?.event, onSaved = null } = {}) {
   const title = el('input.input', { type: 'text', value: report?.title || '', placeholder: suggestReportTitle(monthKey()), maxlength: 80 });
   const notes = el('textarea.textarea', { rows: 2, placeholder: 'Purpose, cost centre, trip' }, report?.notes || '');
   const location = el('input.input', {type: 'text', name: 'location', value: report?.location || '', maxlength: 80, list: 'report-locations'});
   const timeZone = el('input.input', {type: 'text', name: 'timeZone', value: report?.timeZone || '', list: 'expense-time-zones', spellcheck: false});
+  const startDate = el('input.input', {type: 'date', value: report?.event?.startDate ?? reportDay(report), required: event});
+  const endDate = el('input.input', {type: 'date', value: report?.event?.endDate ?? startDate.value, required: event});
   const known = new Map(store.reports.filter((item) => item.location).map((item) => [item.location, item.timeZone]));
   const zones = Intl.supportedValuesOf?.('timeZone') ?? ['America/Los_Angeles', 'Asia/Tokyo', 'Europe/London'];
   location.addEventListener('change', () => { if (known.has(location.value)) timeZone.value = known.get(location.value); });
@@ -279,6 +286,7 @@ export function openReportForm({ report = null, onSaved = null } = {}) {
       try {
         const data = { title: title.value.trim() || title.placeholder, notes: notes.value.trim(),
           location: location.value, timeZone: timeZone.value };
+        if (event) data.event = {startDate: startDate.value, endDate: endDate.value};
         const saved = report ? await store.updateReport(report.id, data) : await store.createReport(data);
         modal.close();
         toast(report ? 'Report updated' : 'Report created');
@@ -287,12 +295,13 @@ export function openReportForm({ report = null, onSaved = null } = {}) {
     },
   },
     field('Title', title),
+    event && el('div.field-row', {}, field('Start date', startDate), field('End date', endDate)),
     el('div.field-row', {}, field('Location', location), field('IANA time zone', timeZone)),
     el('datalist', {id: 'report-locations'}, ...[...known.keys()].map((name) => el('option', {value: name}))),
     el('datalist', {id: 'expense-time-zones'}, ...zones.map((zone) => el('option', {value: zone}))),
     field('Notes', notes, { hint: '(optional)' }),
     feedback,
     el('div.row.end', {}, el('button.btn.btn-ghost', { type: 'button', onclick: () => modal.close() }, 'Cancel'), save));
-  const modal = openModal({ title: report ? 'Edit report' : 'New report', content: form });
+  const modal = openModal({ title: report ? 'Edit report' : event ? 'New event report' : 'New report', content: form });
   return modal;
 }

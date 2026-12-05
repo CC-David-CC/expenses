@@ -3,6 +3,7 @@ import { Store, KV_KEYS, monthPath, STATEMENTS_PATH, REPORTS_PATH, RECEIPTS_DIR 
 import { fakePuter, readJsonFile } from './helpers/fake-puter.js';
 import { reportDay, settlementDifference } from '../src/lib/reports.js';
 import { reportCSV } from '../src/lib/export.js';
+import { eventBalance } from '../src/lib/events.js';
 
 let sdk;
 let store;
@@ -26,6 +27,39 @@ describe('init', () => {
     const s2 = new Store(() => sdk);
     await s2.init();
     expect(s2.settings.baseCurrency).toBe('EUR');
+  });
+});
+
+describe('event reconciliation', () => {
+  it('links each gross invoice once, preserves deposit receipts on retries, and closes only after payment', async () => {
+    const date = '2026-08-20';
+    const {id} = await store.createReport({ title: 'Guest weekend', event: {startDate: date, endDate: date} });
+    const room = {kind: 'room', date, currency: 'EUR', service: 'Guest room', provider: 'East inn', reference: 'BOOK-42', quote: 300};
+    const event = await store.saveBooking(id, null, room);
+    const bookingId = event.event.bookings[0].id;
+    await store.saveBooking(id, null, {...room, kind: 'staff', service: 'Welcome desk', reference: 'SHIFT-14', quote: 0});
+    const current = () => store.report(id).event.bookings[0];
+    const deposit = {kind: 'deposit', date, amount: 100, reference: 'DEPOSIT-42'};
+    await Promise.all([store.recordEventPayment(id, bookingId, deposit), store.recordEventPayment(id, bookingId, deposit)]);
+    expect(current().payments).toHaveLength(1);
+    await expect(store.recordEventPayment(id, bookingId, {...deposit, amount: 90})).rejects.toThrow(/already used/);
+    await expect(store.transitionReport(id, 'submitted')).rejects.toThrow(/invoice/);
+
+    const invoice = await store.addExpense({merchant: 'East inn', amount: 320, currency: 'EUR', date, reportId: id});
+    await store.linkEventInvoice(id, bookingId, invoice.id, 'INV-42');
+    await expect(store.linkEventInvoice(id, store.report(id).event.bookings[1].id, invoice.id, 'INV-42')).rejects.toThrow(/another booking/);
+    await expect(store.setReport([invoice.id], null)).rejects.toThrow(/Unlink/);
+    expect(eventBalance(current(), invoice)).toEqual({actualCents: 32000, depositCents: 10000,
+      paidCents: 10000, dueCents: 22000, creditCents: 0});
+    await store.transitionReport(id, 'submitted');
+    await store.transitionReport(id, 'approved');
+    await expect(store.transitionReport(id, 'reimbursed')).rejects.toThrow(/Reconcile/);
+    await store.recordEventPayment(id, bookingId, {kind: 'balance', date, amount: 220, reference: 'BALANCE-42'});
+    await store.transitionReport(id, 'reimbursed');
+    expect(store.report(id).settlement.event).toEqual(store.report(id).event);
+    expect(store.report(id).settlement.expenses).toHaveLength(1);
+    await store.startCorrection(id, 'Update the transport note');
+    expect(store.report(id).revisions[0].event.bookings[0].payments).toHaveLength(2);
   });
 });
 

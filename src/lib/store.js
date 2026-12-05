@@ -21,6 +21,7 @@ import { uid, round2, extensionFor } from './util.js';
 import { monthKey, todayISO } from './dates.js';
 import {workspace} from './workspace.js';
 import { applyTransition, canTransition, isEditable, reportDay, reportLocation, settlementSnapshot } from './reports.js';
+import { checkEventReady, eventCents, eventDates, eventInvoice, eventPayments, newBooking, newEventPayment, validateEventBackup } from './events.js';
 
 export const KV_KEYS = {
   settings: 'exp:settings:v1',
@@ -293,6 +294,13 @@ export class Store extends EventTarget {
     }
     const previousReceipt = current.receiptPath;
     const next = normalizeExpense({ ...current, ...patch, id, createdAt: current.createdAt });
+    const booking = this.report(current.reportId)?.event?.bookings.find(({invoice}) => invoice?.expenseId === id);
+    if (booking) {
+      if (next.reportId !== current.reportId || next.currency !== current.currency) {
+        throw Error('Unlink the invoice from its booking before changing its report or currency.');
+      }
+      eventCents(next.amount, booking.currency);
+    }
     const invalidatedMatch = current.statementLineId && ['amount', 'currency', 'date'].some((key) => next[key] !== current[key]);
     if (invalidatedMatch) Object.assign(next, { reconciled: false, reconciledAt: null, statementLineId: null });
     const fromKey = monthKey(current.date), toKey = monthKey(next.date);
@@ -322,6 +330,7 @@ export class Store extends EventTarget {
     const current = this.getExpense(id) || (await this.loadAll(), this.getExpense(id));
     if (!current) return;
     this._requireDraft(current.reportId);
+    this._requireUnlinkedInvoice(current);
     const key = monthKey(current.date);
     await this._mutateMonth(key, (list) => list.filter((e) => e.id !== id));
     if (current.statementLineId) await this.unmatchLine(current.statementLineId, { silent: true });
@@ -369,7 +378,13 @@ export class Store extends EventTarget {
     this.emit('reports');
   }
 
-  createReport({ title, notes = '', location, timeZone }) {
+  _requireUnlinkedInvoice(expense) {
+    if (this.report(expense.reportId)?.event?.bookings.some(({invoice}) => invoice?.expenseId === expense.id)) {
+      throw Error('Unlink the invoice from its booking first.');
+    }
+  }
+
+  createReport({ title, notes = '', location, timeZone, event }) {
     return this._enqueue(BOOK_EDITS, async () => {
       const now = Date.now();
       const report = {
@@ -377,6 +392,7 @@ export class Store extends EventTarget {
         ...reportLocation(location, timeZone), revision: 1, revisions: [], settlement: null,
         submittedAt: null, approvedAt: null, reimbursedAt: null, createdAt: now, updatedAt: now,
       };
+      if (event) report.event = { ...eventDates(event.startDate, event.endDate), bookings: [] };
       await this._saveReports([report, ...this.reports]);
       return report;
     });
@@ -387,8 +403,71 @@ export class Store extends EventTarget {
       const report = this._requireDraft(id);
       const { title, notes, location, timeZone } = { ...report, ...patch };
       const next = { ...report, title, notes, ...reportLocation(location, timeZone), updatedAt: Date.now() };
+      if (report.event && patch.event) {
+        const dates = eventDates(patch.event.startDate, patch.event.endDate);
+        if (report.event.bookings.some(({date}) => date < dates.startDate || date > dates.endDate)) {
+          throw Error('Keep the event dates wide enough for its bookings.');
+        }
+        next.event = { ...report.event, ...dates };
+      }
       await this._saveReports(this.reports.map((r) => r.id === id ? next : r));
       return next;
+    });
+  }
+
+  async _saveEventBookings(report, bookings) {
+    const next = { ...report, event: { ...report.event, bookings }, updatedAt: Date.now() };
+    await this._saveReports(this.reports.map((r) => r.id === report.id ? next : r));
+    return next;
+  }
+
+  _eventBooking(report, id) {
+    const booking = report?.event?.bookings.find((entry) => entry.id === id);
+    if (!booking) throw Error('Booking not found.');
+    return booking;
+  }
+
+  saveBooking(reportId, id, input) {
+    return this._enqueue(BOOK_EDITS, async () => {
+      const report = this._requireDraft(reportId);
+      const event = report?.event;
+      if (!event) throw Error('Event not found.');
+      const booking = newBooking(input, event, id ? this._eventBooking(report, id) : null);
+      return this._saveEventBookings(report, id ? event.bookings.map((row) => row.id === id ? booking : row)
+        : [...event.bookings, booking]);
+    });
+  }
+
+  linkEventInvoice(reportId, id, expenseId, reference) {
+    return this._enqueue(BOOK_EDITS, async () => {
+      const report = this._requireDraft(reportId);
+      const booking = this._eventBooking(report, id);
+      if (!expenseId && booking.payments.some(({kind}) => kind === 'balance')) {
+        throw Error('This booking has a balance payment. Keep its final invoice linked.');
+      }
+      if (expenseId && report.event.bookings.some((row) => row.id !== id && row.invoice?.expenseId === expenseId)) {
+        throw Error('This invoice already belongs to another booking.');
+      }
+      const expenses = expenseId && await this.loadAll();
+      const invoice = expenseId ? eventInvoice(booking, expenses.find((row) => row.id === expenseId), reportId, reference) : null;
+      return this._saveEventBookings(report, report.event.bookings.map((row) => row.id === id ? { ...row, invoice } : row));
+    });
+  }
+
+  recordEventPayment(reportId, id, input) {
+    return this._enqueue(BOOK_EDITS, async () => {
+      const report = this.report(reportId);
+      if (!report || !['draft', 'approved'].includes(report.status)) throw Error('Payment entry is locked for this report.');
+      const booking = this._eventBooking(report, id);
+      const payment = newEventPayment(input, booking);
+      const prior = booking.payments.find(({reference}) => reference === payment.reference);
+      if (prior) {
+        if (prior.date === payment.date && prior.kind === payment.kind && prior.cents === payment.cents) return report;
+        throw Error('This payment reference is already used.');
+      }
+      const next = { ...booking, payments: [...booking.payments, payment] };
+      eventPayments(next);
+      return this._saveEventBookings(report, report.event.bookings.map((row) => row.id === id ? next : row));
     });
   }
 
@@ -398,6 +477,9 @@ export class Store extends EventTarget {
       if (!report) throw Error('Report not found');
       if (!canTransition(report.status, to)) throw Error(`Cannot move a ${report.status} report to ${to}`);
       const next = applyTransition(report, to);
+      if (report.event && (to === 'submitted' || to === 'reimbursed')) {
+        checkEventReady(report, await this.loadAll(), to === 'reimbursed');
+      }
       if (to === 'reimbursed') next.settlement = settlementSnapshot(next, await this.loadAll(), this.categories);
       await this._saveReports(this.reports.map((r) => r.id === id ? next : r));
       return next;
@@ -426,6 +508,9 @@ export class Store extends EventTarget {
     return this._enqueue(BOOK_EDITS, async () => {
       const report = this._requireDraft(id);
       if (report.revisions?.length) throw Error('This report has reimbursement history and cannot be deleted.');
+      if (report.event?.bookings.some(({invoice, payments}) => invoice || payments.length)) {
+        throw Error('Keep this report with its recorded invoices and payments.');
+      }
       const affected = (await this.loadAll()).filter((e) => e.reportId === id).map((e) => e.id);
       await this._setReport(affected, null);
       await this._saveReports(this.reports.filter((r) => r.id !== id));
@@ -442,7 +527,10 @@ export class Store extends EventTarget {
     if (!ids.size) return;
     this._requireDraft(reportId);
     const all = await this.loadAll();
-    for (const expense of all) if (ids.has(expense.id)) this._requireDraft(expense.reportId);
+    for (const expense of all) if (ids.has(expense.id)) {
+      this._requireDraft(expense.reportId);
+      if (expense.reportId !== reportId) this._requireUnlinkedInvoice(expense);
+    }
     const now = Date.now();
     for (const key of this.months) {
       const list = this._months.get(key) || [];
@@ -562,6 +650,7 @@ export class Store extends EventTarget {
    */
   async importAll(data) {
     if (!data || data.app !== 'expenses') throw new Error('Not an Expenses export');
+    validateEventBackup(data);
     const months = Object.keys(data.expenses || {}).sort().reverse();
     const stale = this.months.filter((k) => !months.includes(k));
     this.settings = { ...DEFAULT_SETTINGS, ...(data.settings || {}) };

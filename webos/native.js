@@ -6,9 +6,11 @@ import wasmUrl from './wasm/webos_expenses_bg.wasm?url';
 import {mountShell} from '../src/ui/shell.js';
 import {applyTheme} from '../src/ui/theme.js';
 import {reportLocation} from '../src/lib/reports.js';
+import {validateEventBackup} from '../src/lib/events.js';
 
 function receipts(backup) {
   const inventory = JSON.parse(receiptInventory(JSON.stringify(backup), RECEIPTS_DIR));
+  validateEventBackup(backup);
   for (const report of backup.reports) {
     for (const revision of [report, ...(report.revisions || []), report.settlement].filter(Boolean)) {
       const normalized = reportLocation(revision.location, revision.timeZone);

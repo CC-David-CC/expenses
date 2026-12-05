@@ -168,6 +168,11 @@ body.selecting .fab { display: none; }
 @media (min-width: 760px) { .report-summary { grid-template-columns: auto 1fr; align-items: center; } .report-summary .timeline { grid-column: span 2; } }
 .report-total .label { display: block; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; color: var(--ink-3); }
 .report-total .value { font-size: 30px; font-weight: 800; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+.event-booking { border-top: 1px solid var(--hairline); margin-top: 16px; padding-top: 12px; overflow-wrap: anywhere; }
+.event-booking h3 { margin: 0; }
+.event-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 8px 16px; }
+.event-facts dt { color: var(--ink-3); font-size: .85em; }
+.event-facts dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .report-facts { display: flex; gap: 18px; flex-wrap: wrap; }
 .fact { display: flex; align-items: center; gap: 6px; color: var(--ink-2); font-size: 13.5px; }
 .fact svg { color: var(--ink-3); }

@@ -57,6 +57,7 @@ export function settlementSnapshot(report, expenses, categories) {
     revision: report.revision ?? 1, title: report.title, notes: report.notes,
     location: report.location ?? null, timeZone: report.timeZone ?? null,
     reimbursedAt: report.reimbursedAt, expenses: reportExpenses(report, expenses), categories,
+    ...(report.event && { event: report.event }),
   });
 }
 

@@ -12,6 +12,12 @@ Signed-in edits use the existing project grants and revision checks. The owner c
 
 At retirement, the accepted editions of approved and reimbursed reports, archived corrections and Accounting source events stay reconstructible at their original digests. Unissued drafts, unused posting routes and unreferenced receipts can be removed. An existing document grant can reopen an explicitly shared book as a read-only copy. The posting route itself confers no read permission. When the same account owns the Accounting destination, Accounting defers retirement while approved postings are still pending.
 
+## Event reports
+
+Use **Reports → New event report** to set the dates. Add the confirmed rooms, meals, staff, transport and vendor services with their providers, references and agreed quotes. Capture each final invoice through Expenses and link its gross expense to the booking. Record deposits, balance payments and refunds with their own dated references. The event shows actual cost from the linked invoices and calculates net paid, balance due and refunds due in each booking currency.
+
+Submit the report once its expenses match the bookings. An approved event can record remaining payments. Closing it requires each booking to be paid or refunded to its final cost. Settlements retain the bookings, original invoice receipts and payment history in the saved edition.
+
 ## Physical phone replay
 
 1. Open Management → Finance & Sales → Expenses, create a report, tap Capture receipt and choose a small test image. Enter the merchant and amount, select the report and save.
