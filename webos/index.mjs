@@ -372,6 +372,8 @@ export function mount(host) {
     if (context.valid() && !controller.signal.aborted) installRegionalShipments(view,context,controller.signal,manifest.id);
     const {installPurchasingAgents} = await import('./purchasing-agents.mjs');
     installPurchasingAgents(view,context,controller.signal,manifest.id);
+    const {installRestrictedGrants} = await import('./restricted-grants.mjs');
+    installRestrictedGrants(view,context,controller.signal,manifest.id);
     const {installTeamProjects}=await import('./team-projects.mjs');
     await installTeamProjects(view,context,controller.signal,manifest);
     if (controller.signal.aborted) return;
