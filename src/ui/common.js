@@ -23,8 +23,8 @@ export function catDot(cat, { sm = false } = {}) {
 
 const STATUS_ICON = { draft: 'pencil', submitted: 'send', approved: 'badge', reimbursed: 'banknote' };
 
-export function statusBadge(status) {
-  return el(`span.badge.${status}`, { html: icon(STATUS_ICON[status] || 'circleDashed', 12, 2.4) }, STATUS_LABEL[status] || status);
+export function statusBadge(status, label = STATUS_LABEL[status] || status) {
+  return el(`span.badge.${status}`, { html: icon(STATUS_ICON[status] || 'circleDashed', 12, 2.4) }, label);
 }
 
 /** Thumbnail: the receipt image when there is one, otherwise the category dot. */

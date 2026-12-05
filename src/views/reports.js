@@ -15,6 +15,7 @@ import { eventBookings } from './event-bookings.js';
 
 const locationLabel = (report) => report.location ? `${report.location} · ${report.timeZone}` : 'Browser calendar';
 const localDate = (report, at) => formatDate(reportDay(report, new Date(at)));
+const reportStatus = (report, status = report.status) => report.event && status === 'reimbursed' ? 'Closed' : STATUS_LABEL[status];
 
 function downloadCSV({text, filename}) {
   downloadBlob(new Blob([text], {type: 'text/csv;charset=utf-8'}), filename);
@@ -113,14 +114,14 @@ function reportsList({ navigate }) {
     const t = reportTotals(r, expenses);
     const step = REPORT_STATUSES.indexOf(r.status);
     return el('a.report-card', { href: `#/reports/${r.id}` },
-      el('div.row.between', {}, el('h3.report-card-title.truncate', {}, r.title), statusBadge(r.status)),
+      el('div.row.between', {}, el('h3.report-card-title.truncate', {}, r.title), statusBadge(r.status, reportStatus(r))),
       el('div.report-card-total', {}, formatTotals(t.byCurrency, store.settings.baseCurrency)),
       el('p.report-card-meta', {}, `${locationLabel(r)} · ${reportDay(r)} · Revision ${r.revision ?? 1}`),
       el('div.report-card-meta', {},
         `${t.count} expense${t.count === 1 ? '' : 's'}`,
         t.count ? `, ${t.withReceipt}/${t.count} with receipts` : '',
         r.status === 'reimbursed' && r.reimbursedAt ? `, paid ${localDate(r, r.reimbursedAt)}` : ''),
-      el('ol.steps', { 'aria-label': `Status: ${STATUS_LABEL[r.status]}` }, REPORT_STATUSES.map((s, i) => el('li', { className: `step${i <= step ? ' done' : ''}`, 'aria-current': s === r.status ? 'step' : null }, el('span.visually-hidden', {}, STATUS_LABEL[s]))))
+      el('ol.steps', { 'aria-label': `Status: ${reportStatus(r)}` }, REPORT_STATUSES.map((s, i) => el('li', { className: `step${i <= step ? ' done' : ''}`, 'aria-current': s === r.status ? 'step' : null }, el('span.visually-hidden', {}, reportStatus(r,s)))))
     );
   }
 
@@ -166,7 +167,7 @@ function reportDetail({ navigate, id }) {
           const ok = await confirmDialog({ title: 'Submit without every receipt?', message: `${missingReceipts} expense${missingReceipts === 1 ? ' has' : 's have'} no receipt attached. You can still submit, but the expenses are locked until the report is withdrawn.`, confirmLabel: 'Submit anyway', danger: false });
           if (!ok) return;
         }
-        try { await store.transitionReport(id, next); toast(`Report ${STATUS_LABEL[next].toLowerCase()}`); } catch (err) { toast(err.message); }
+        try { await store.transitionReport(id, next); toast(`Report ${reportStatus(report,next).toLowerCase()}`); } catch (err) { toast(err.message); }
       },
     }, report.event && next === 'reimbursed' ? 'Close paid event'
       : previous && next === 'reimbursed' ? 'Record correction settled' : transitionLabel(report.status));
@@ -196,7 +197,7 @@ function reportDetail({ navigate, id }) {
         draft: previous?.correctedAt ?? report.createdAt }[s];
       return el('li', { className: `tl-step${i <= step ? ' done' : ''}${s === report.status ? ' current' : ''}`, 'aria-current': s === report.status ? 'step' : null },
         el('span.tl-dot', { 'aria-hidden': 'true' }),
-        el('span.tl-label', {}, STATUS_LABEL[s]),
+        el('span.tl-label', {}, reportStatus(report,s)),
         el('span.tl-date', {}, i <= step && at ? localDate(report, at) : ''));
     }));
 
@@ -204,7 +205,7 @@ function reportDetail({ navigate, id }) {
       el('a.back-link', { href: '#/reports', html: icon('chevL', 16, 2.2) }, 'Reports'),
       el('div.page-head', {},
         el('div', {},
-          el('div.row', {}, el('h1.page-title', { id: 'rep-title' }, report.title), statusBadge(report.status)),
+          el('div.row', {}, el('h1.page-title', { id: 'rep-title' }, report.title), statusBadge(report.status, reportStatus(report))),
           el('p.page-sub', {}, `${locationLabel(report)} · ${reportDay(report)} · Revision ${report.revision ?? 1}`),
           report.notes && el('p.page-sub', {}, report.notes)),
         more),
@@ -212,12 +213,13 @@ function reportDetail({ navigate, id }) {
         el('div.report-total', {}, el('span.label', {}, 'Total'), el('span.value', {}, formatTotals(t.byCurrency, store.settings.baseCurrency))),
         el('div.report-facts', {},
           fact('receipt', `${t.withReceipt}/${t.count}`, 'with receipts'),
-          fact('circleCheck', `${t.reconciled}/${t.count}`, 'reconciled'),
+          fact('circleCheck', `${t.reconciled}/${t.count}`, report.event ? 'matched to a statement' : 'reconciled'),
           fact('layers', String(t.count), t.count === 1 ? 'expense' : 'expenses')),
         timeline),
       !editable && el('div.banner', {}, el('span', { html: icon('info', 15, 2.2) }), el('span.grow', {},
         report.status === 'submitted' ? 'Withdraw this report to edit its expenses.' : report.status === 'approved'
-          ? 'This report is approved. Record reimbursement once it has been paid.' : 'This report is locked. Start a correction to change expenses.')),
+          ? report.event ? 'Record the remaining payments before closing the event.' : 'This report is approved. Record reimbursement once it has been paid.'
+          : 'This report is locked. Start a correction to change expenses.')),
       previous && revisionHistory(report, expenses, previous),
       report.event && eventBookings(report, expenses),
       el('div.card', {},
