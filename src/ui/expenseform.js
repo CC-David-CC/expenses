@@ -9,7 +9,7 @@ import { icon } from './icons.js';
 import { openModal, confirmDialog } from './modal.js';
 import { toast } from './toast.js';
 import { store } from '../lib/store.js';
-import { parseAmount, formatMoney } from '../lib/money.js';
+import { parseExpenseAmount, formatMoney } from '../lib/money.js';
 import { todayISO, isValidISO } from '../lib/dates.js';
 import { CURRENCIES } from '../lib/currencies.js';
 const PAYMENT_METHODS = ['Card', 'Cash', 'Bank transfer', 'Mobile payment', 'Other'];
@@ -37,6 +37,7 @@ export function openExpenseForm({ expense = null, prefill = {}, receiptFile = nu
   const method = el('select.select', {},
     PAYMENT_METHODS.map((m) => el('option', { value: m, selected: m === base.paymentMethod }, m)));
   const tax = el('input.input', { type: 'text', inputmode: 'decimal', value: base.tax != null && base.tax !== '' ? Number(base.tax).toFixed(2) : '', placeholder: 'Optional' });
+  const taxErr = inlineError(tax);
   const notes = el('textarea.textarea', { rows: 2, placeholder: 'Attendees, purpose, project' }, base.notes || '');
 
   const draftReports = store.reports.filter((r) => isEditable(r));
@@ -146,21 +147,27 @@ export function openExpenseForm({ expense = null, prefill = {}, receiptFile = nu
     onsubmit: async (e) => {
       e.preventDefault();
       if (reportLocked) return;
-      const amt = parseAmount(amount.value);
+      const amt = parseExpenseAmount(amount.value, currency.value);
+      const taxVal = parseExpenseAmount(tax.value, currency.value);
+      const currencyHint = 'Use ' + currency.value + ' or change Currency.';
+      // A valid number that fails only with the selected currency needs a different explanation.
+      const amountHint = amt === null && parseExpenseAmount(amount.value) !== null
+        ? currencyHint : 'Enter an amount such as 12.50 or 12,50';
+      const taxHint = taxVal === null && parseExpenseAmount(tax.value) !== null
+        ? currencyHint : 'Enter tax such as 1.25 or 1,25, or leave it blank';
       const today = reportDay(store.report(report.value));
-      let bad = false;
       merchantErr.show(merchant.value.trim() ? null : 'Enter a merchant name');
-      amountErr.show(amt === null || amt <= 0 ? 'Enter an amount greater than zero' : null);
+      amountErr.show(amt === null ? amountHint : amt <= 0 ? 'Enter an amount greater than zero' : null);
+      taxErr.show(tax.value.trim() && taxVal === null ? taxHint : null);
       dateErr.show(isValidISO(date.value) && date.value <= today ? null : 'Enter a date, today or earlier in the report calendar');
-      bad = !merchant.value.trim() || amt === null || amt <= 0 || !isValidISO(date.value) || date.value > today;
-      if (bad) { form.querySelector('[aria-invalid="true"]')?.focus(); return; }
+      const invalid = form.querySelector('[aria-invalid="true"]');
+      if (invalid) { invalid.focus(); return; }
 
       saveBtn.disabled = true;
       saveBtn.textContent = pendingFile ? 'Uploading receipt' : 'Saving';
-      const taxVal = parseAmount(tax.value);
       const data = {
         merchant: merchant.value.trim(), amount: amt, currency: currency.value, date: date.value,
-        categoryId: category.value || null, paymentMethod: method.value, tax: taxVal === null ? null : taxVal,
+        categoryId: category.value || null, paymentMethod: method.value, tax: taxVal,
         notes: notes.value.trim(), items: base.items || [], ocr: base.ocr || (ocr ? { source: ocr.source, confidence: ocr.confidence, at: Date.now() } : null),
         reportId: reportLocked ? base.reportId : (report.value || null),
       };
@@ -187,12 +194,12 @@ export function openExpenseForm({ expense = null, prefill = {}, receiptFile = nu
             } catch (err) {
               if (newReceipt) await store.deleteReceipt(newReceipt.receiptPath);
               console.error(err);
-              toast('Expense saved, but the receipt didn’t upload', { icon: 'warn' });
+              toast('Receipt not attached. Try again.', { icon: 'warn' });
             }
           }
         }
         modal.close();
-        toast(editing ? 'Expense updated' : 'Expense saved');
+        toast(editing ? 'Expense updated. Save the project to keep your changes.' : 'Expense added. Save the project to keep it.');
         onSaved?.(saved);
       } catch (err) {
         if (newReceipt) await store.deleteReceipt(newReceipt.receiptPath);
@@ -216,7 +223,7 @@ export function openExpenseForm({ expense = null, prefill = {}, receiptFile = nu
       field('Category', el('div.select-wrap', {}, category))),
     el('div.field-row', {},
       field('Paid with', el('div.select-wrap', {}, method)),
-      field('Tax', tax, { hint: '(optional)' })),
+      field('Tax', tax, { hint: '(optional)', error: taxErr })),
     field('Report', el('div.select-wrap', {}, report), reportLocked ? { hint: 'This report is locked.' } : {}),
     field('Notes', notes, { hint: '(optional)' }),
     itemsBlock,
